@@ -23,6 +23,7 @@
 package fakeyk
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"slices"
@@ -62,6 +63,11 @@ var ErrCrashed = errors.New("fakeyk: the card stopped answering")
 // modeled on a real device (including its USB interface configuration).
 type Firmware struct {
 	version [3]byte
+	// token2 reports whether this is not a YubiKey but a Token2 key, with the
+	// differences in token2.go.
+	token2 bool
+	// bio reports whether a Token2 key has a fingerprint sensor.
+	bio bool
 	// prerelease reports whether this is pre-release firmware: applets report
 	// version 0.0.1 and the real version lives in the management applet's
 	// device info.
@@ -257,6 +263,9 @@ var Firmware437NotSupported = func() *Firmware {
 }()
 
 // Firmwares returns all supported firmware profiles.
+//
+// It omits [FirmwareToken2R34] and [FirmwareToken2R34Bio], as internal/piv and
+// setup don't support Token2 keys yet.
 func Firmwares() []*Firmware {
 	return []*Firmware{Firmware437, Firmware543FIPS, Firmware571, Firmware574FIPS, Firmware600Beta}
 }
@@ -264,8 +273,18 @@ func Firmwares() []*Firmware {
 // FIPS reports whether this is a FIPS firmware profile.
 func (f *Firmware) FIPS() bool { return f.fips }
 
+// Token2 reports whether this is the profile of a Token2 key.
+func (f *Firmware) Token2() bool { return f.token2 }
+
+// MaxTries returns the number of PIN and PUK tries.
+func (f *Firmware) MaxTries() int {
+	_, _, _, tries := f.defaults()
+	return tries
+}
+
 // String returns the firmware version formatted as "major.minor.patch", with
-// ".beta.1" appended for pre-release firmware and " FIPS" for FIPS firmware.
+// ".beta.1" appended for pre-release firmware, " FIPS" for FIPS firmware, and
+// " Token2" or " Token2 Bio" for Token2 keys.
 func (f *Firmware) String() string {
 	s := fmt.Sprintf("%d.%d.%d", f.version[0], f.version[1], f.version[2])
 	if f.prerelease {
@@ -273,6 +292,12 @@ func (f *Firmware) String() string {
 	}
 	if f.fips {
 		s += " FIPS"
+	}
+	if f.token2 {
+		s += " Token2"
+	}
+	if f.bio {
+		s += " Bio"
 	}
 	return s
 }
@@ -304,10 +329,16 @@ type Card struct {
 	released *sync.Cond
 	conns    []*conn
 	// transaction is the connection currently holding a transaction, if any.
-	transaction    *conn
-	untouched      bool
-	unplugged      bool
-	touches        int
+	transaction *conn
+	untouched   bool
+	unplugged   bool
+	touches     int
+	// touchSeen and touchSeenAt are the last touch of a Token2 key. They outlast
+	// the session, as it's not known whether the key's memory of a touch does.
+	touchSeen   bool
+	touchSeenAt time.Duration
+	// bio is the state of fingerprint verification of Token2 Bio keys.
+	bio            bioState
 	crashes        []string
 	crashesAllowed bool
 
@@ -318,6 +349,8 @@ type Card struct {
 
 	// attestCert is the device attestation certificate, which survives PIV resets.
 	attestCert []byte
+	// chuid is the CHUID object of Token2 keys, which survives PIV resets.
+	chuid []byte
 
 	pivState
 	session
@@ -327,8 +360,15 @@ type Card struct {
 func New(fw *Firmware, serial uint32) *Card {
 	c := &Card{fw: fw, serial: serial}
 	c.released = sync.NewCond(&c.mu)
-	c.initAttestation()
+	if fw.token2 {
+		c.token2InitAttestation()
+		c.chuid = append([]byte{0x34, 0x10}, make([]byte, 16)...)
+		rand.Read(c.chuid[2:])
+	} else {
+		c.initAttestation()
+	}
 	c.resetPIV()
+	c.bio.reset = false
 	return c
 }
 
@@ -414,7 +454,8 @@ func (c *Card) SetTouch(touch bool) {
 //   - Idle power-down (matching macOS PC/SC): when no connections are open,
 //     the card keeps volatile state (selected applet and PIN verification) for
 //     up to 5 seconds and clears it after 8 seconds. Reconnecting between 5
-//     and 8 seconds returns [ErrNotModeled].
+//     and 8 seconds returns [ErrNotModeled]. The Token2 profile clears it after
+//     4 seconds, and returns [ErrNotModeled] for anything between 0 and that.
 func (c *Card) Advance(d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -474,10 +515,14 @@ type backend struct {
 }
 
 func (b *backend) readerName(i int) string {
-	if i == 0 {
-		return "Yubico YubiKey FIDO+CCID"
+	name := "Yubico YubiKey FIDO+CCID"
+	if b.cards[i].fw.token2 {
+		name = "TOKEN2 FIDO2 Security Key"
 	}
-	return fmt.Sprintf("Yubico YubiKey FIDO+CCID %02d", i)
+	if i == 0 {
+		return name
+	}
+	return fmt.Sprintf("%s %02d", name, i)
 }
 
 func (b *backend) Readers() ([]string, error) {
@@ -509,10 +554,14 @@ func (b *backend) Connect(reader string, mode piv.ShareMode) (piv.Conn, error) {
 			}
 		}
 		if len(c.conns) == 0 {
+			keeps, loses := idleKeeps, idleLoses
+			if c.fw.token2 {
+				keeps, loses = 0, token2IdleLoses
+			}
 			switch idle := c.now - c.idleSince; {
-			case idle >= idleLoses:
+			case idle >= loses:
 				c.session = session{}
-			case idle > idleKeeps:
+			case idle > keeps:
 				return nil, notModeled("a connection %v after the last one closed", idle)
 			}
 		}
@@ -667,6 +716,7 @@ var (
 // Status words.
 const (
 	swOK                   = 0x9000
+	swNotTouched           = 0x6600 // on Token2 keys
 	swWrongLength          = 0x6700
 	swMoreData             = 0x6100 // low byte is remaining response length (0x00 or 0xff if >255)
 	swVerifyFailed         = 0x63c0 // low nibble is remaining retry count
@@ -677,6 +727,7 @@ const (
 	swFunctionNotSupported = 0x6a81
 	swFileNotFound         = 0x6a82
 	swNotEnoughMemory      = 0x6a84
+	swIncorrectP1P2        = 0x6a86
 	swReferenceDataMissing = 0x6a88
 	swWrongParameters      = 0x6b00
 	swInsNotSupported      = 0x6d00
@@ -696,15 +747,22 @@ func (c *Card) transmit(cmd []byte) ([]byte, error) {
 		}
 		data = cmd[5 : 5+lc]
 	}
-	if cla != 0x00 && cla != 0x10 {
+	poll := c.fw.bio && cla == 0x80 && ins == insPollScan
+	if cla != 0x00 && cla != 0x10 && !poll {
 		return nil, notModeled("class byte %#02x", cla)
 	}
 
 	if ins == insGetResponse {
 		if c.pending == nil {
+			if c.fw.token2 {
+				return c.respond(nil, swConditionsNotMet), nil
+			}
 			return nil, notModeled("GET RESPONSE with no response left")
 		}
 		return c.respond(nil, swOK), nil
+	}
+	if c.fw.token2 && len(cmd) == 5 && cmd[4] != 0 {
+		return nil, notModeled("Le %#02x on a Token2 key", cmd[4]) // some fail
 	}
 	c.pending = nil
 
@@ -724,9 +782,24 @@ func (c *Card) transmit(cmd []byte) ([]byte, error) {
 		return c.respond(nil, swOK), nil
 	}
 
-	resp, sw, err := c.dispatch(ins, p1, p2, data)
+	var resp []byte
+	var sw uint16
+	var err error
+	switch {
+	case poll:
+		resp, sw, err = c.pollScan(p1, p2, data)
+	case c.scanning:
+		err = notModeled("command %#02x during a fingerprint scan", ins)
+	default:
+		resp, sw, err = c.dispatch(ins, p1, p2, data)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if c.fw.token2 && sw == swOK && len(resp) > 0 {
+		// Every response is only announced, and left to GET RESPONSE.
+		c.pending = resp
+		return []byte{swMoreData >> 8, byte(min(len(resp), 0x100))}, nil
 	}
 	return c.respond(resp, sw), nil
 }
@@ -754,6 +827,9 @@ func (c *Card) respond(data []byte, sw uint16) []byte {
 }
 
 func (c *Card) dispatch(ins, p1, p2 byte, data []byte) ([]byte, uint16, error) {
+	if c.fw.token2 {
+		return c.token2Dispatch(ins, p1, p2, data)
+	}
 	if ins == insSelect {
 		return c.selectApplet(p1, p2, data)
 	}

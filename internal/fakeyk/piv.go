@@ -41,6 +41,7 @@ const (
 	insGetData         = 0xcb
 	insPutData         = 0xdb
 	insNone            = 0xee // unsupported instruction used in tests
+	insMoveKey         = 0xf6
 	insGetMetadata     = 0xf7
 	insGetSerial       = 0xf8
 	insAttest          = 0xf9
@@ -126,6 +127,9 @@ type pivState struct {
 	// crashedObjects is set after a PUT DATA crash and cleared on PIV reset.
 	// While set, modifying or deleting any existing object crashes again.
 	crashedObjects bool
+	// chuidWritten is set on Token2 keys once the CHUID was written, after
+	// which it can't be changed again until PIV is reset.
+	chuidWritten bool
 }
 
 // pivSession holds volatile PIV session state cleared when another applet is
@@ -140,6 +144,12 @@ type pivSession struct {
 	// witness is the random plaintext challenge sent encrypted to the host in
 	// step 1 of mutual management-key authentication.
 	witness []byte
+
+	// scanning is whether a fingerprint scan is in progress, scanPolls is how
+	// often it was polled, and scanFinger is the finger it saw.
+	scanning   bool
+	scanPolls  int
+	scanFinger Finger
 }
 
 // pinAge tracks whether a PINPolicyAlways key can use the current PIN
@@ -183,21 +193,28 @@ var attestationKey = sync.OnceValue(func() *rsa.PrivateKey {
 
 // resetPIV restores the PIV applet to its factory default state.
 func (c *Card) resetPIV() {
+	pin, puk, managementKey, tries := c.fw.defaults()
 	c.pivState = pivState{
-		pin:           defaultPIN,
-		puk:           defaultPUK,
-		pinTries:      maxTries,
-		pukTries:      maxTries,
-		managementKey: defaultManagementKey,
+		pin:           pin,
+		puk:           puk,
+		pinTries:      tries,
+		pukTries:      tries,
+		managementKey: managementKey,
 		managementAlg: c.fw.defaultManagementAlg,
 		slots:         make(map[byte]*slot),
 		objects:       make(map[uint32][]byte),
 	}
+	if c.fw.token2 {
+		c.objects[objectCCC] = token2CCC
+	}
 	c.pivSession = pivSession{}
+	c.bio.reset = true
 }
 
 func (c *Card) managementKeyIsDefault() bool {
-	return c.managementAlg == c.fw.defaultManagementAlg && bytes.Equal(c.managementKey, defaultManagementKey)
+	_, _, key, _ := c.fw.defaults()
+	// Token2 keys only compare the key, not the algorithm.
+	return (c.managementAlg == c.fw.defaultManagementAlg || c.fw.token2) && bytes.Equal(c.managementKey, key)
 }
 
 // fipsApproved reports whether the card allows operations gated on changing
@@ -253,6 +270,10 @@ func (c *Card) pivCommand(ins, p1, p2 byte, data []byte) ([]byte, uint16, error)
 		if !c.fw.serialInPIV {
 			return nil, swInsNotSupported, nil
 		}
+		if c.fw.token2 {
+			serial, err := token2Serial(c.serial)
+			return serial, swOK, err
+		}
 		return be32(c.serial), swOK, nil
 
 	case insVerify:
@@ -289,6 +310,9 @@ func (c *Card) pivCommand(ins, p1, p2 byte, data []byte) ([]byte, uint16, error)
 		return c.getMetadata(p1, p2)
 
 	case insAttest:
+		if c.fw.token2 {
+			return c.token2Attest(p1, p2)
+		}
 		return c.attest(p1, p2)
 
 	case insSetManagement:
@@ -369,7 +393,7 @@ func (c *Card) verify(p1, p2 byte, data []byte) ([]byte, uint16, error) {
 			}
 			return nil, wrong(c.pinTries), nil
 		}
-		c.pinTries = maxTries
+		c.pinTries = c.fw.MaxTries()
 		c.pinVerified = true
 		return nil, swOK, nil
 	}
@@ -472,7 +496,7 @@ func (c *Card) authenticateManagement(alg byte, data []byte) ([]byte, uint16, er
 	switch {
 	case hasWitness && len(witness) == 0 && len(objs) == 1:
 		// Starting a new authentication clears any previous one.
-		c.managementAuth = false
+		c.managementAuth = c.managementAuth && c.fw.token2
 		enc := make([]byte, n)
 		c.witness = make([]byte, n)
 		rand.Read(c.witness)
@@ -482,7 +506,7 @@ func (c *Card) authenticateManagement(alg byte, data []byte) ([]byte, uint16, er
 	case hasChallenge && len(challenge) == 0 && len(objs) == 1:
 		// One-way authentication: host requests a challenge to encrypt itself.
 		c.witness = nil
-		c.managementAuth = false
+		c.managementAuth = c.managementAuth && c.fw.token2
 		random := make([]byte, n)
 		rand.Read(random)
 		return encodeTLV(0x7c, encodeTLV(0x81, random)), swOK, nil
@@ -506,9 +530,20 @@ func (c *Card) authenticateManagement(alg byte, data []byte) ([]byte, uint16, er
 // authenticate handles GENERAL AUTHENTICATE for private key signing.
 func (c *Card) authenticate(alg, key byte, data []byte) ([]byte, uint16, error) {
 	s := c.slots[key]
+	if c.fw.token2 && s != nil && alg != s.alg && s.touchPolicy != touchPolicyNever {
+		// Token2 keys ask for the touch before they look at the algorithm.
+		if c.untouched {
+			return nil, swNotTouched, nil
+		}
+		if s.touchPolicy == touchPolicyCached {
+			return nil, 0, notModeled("touch policy \"cached\" with the wrong algorithm")
+		}
+		c.token2Touch(false)
+		return nil, swIncorrectData, nil
+	}
 	if s == nil || alg != s.alg {
 		// Unknown slot, empty slot, or algorithm mismatch.
-		if key == keyAttestation && alg == algRSA2048 {
+		if attestationAlg, _ := c.fw.attestationPublicKey(); key == keyAttestation && alg == attestationAlg {
 			return nil, 0, notModeled("private key operation with the attestation key")
 		}
 		return nil, swIncorrectData, nil
@@ -521,7 +556,10 @@ func (c *Card) authenticate(alg, key byte, data []byte) ([]byte, uint16, error) 
 	if err != nil {
 		return nil, 0, notModeled("private key operation with data %x", data)
 	}
-	// Leading empty response tag (0x82) is optional.
+	// Leading empty response tag (0x82) is optional, except on Token2 keys.
+	if c.fw.token2 && len(objs) == 1 && objs[0].tag == 0x81 {
+		return nil, swIncorrectData, nil
+	}
 	if len(objs) >= 2 && objs[0].tag == 0x82 && len(objs[0].value) == 0 {
 		objs = objs[1:]
 	}
@@ -564,16 +602,26 @@ func (c *Card) authenticate(alg, key byte, data []byte) ([]byte, uint16, error) 
 			return nil, 0, err
 		}
 		if !cached {
+			if c.untouched && c.fw.token2 {
+				return nil, swNotTouched, nil
+			}
 			if c.untouched {
 				return nil, swSecurityStatus, nil
 			}
-			c.touches++
-			if s.touchPolicy == touchPolicyCached {
+			if c.fw.token2 {
+				c.token2Touch(c.pinSatisfied(s))
+			} else {
+				c.touches++
+			}
+			if s.touchPolicy == touchPolicyCached && !c.fw.token2 {
 				c.touchCached, c.touchSlot, c.touchAt = true, key, c.now
 			}
 		}
 		if s.touchPolicy == touchPolicyCached {
 			c.touchUsed = c.now
+		}
+		if c.fw.token2 && !c.pinSatisfied(s) && (s.touchPolicy == touchPolicyCached || s.pinPolicy == pinPolicyAlways && !c.pinVerified) {
+			return nil, 0, notModeled("private key operation without the PIN with PIN policy %d and touch policy %d", s.pinPolicy, s.touchPolicy)
 		}
 	}
 	switch s.pinPolicy {
@@ -607,13 +655,27 @@ func (c *Card) authenticate(alg, key byte, data []byte) ([]byte, uint16, error) 
 	return encodeTLV(0x7c, encodeTLV(0x82, sig)), swOK, nil
 }
 
+// pinSatisfied reports whether the PIN policy of s allows using it now.
+func (c *Card) pinSatisfied(s *slot) bool {
+	switch s.pinPolicy {
+	case pinPolicyOnce:
+		return c.pinVerified
+	case pinPolicyAlways:
+		return c.pinVerified && c.pinAge == pinFresh
+	}
+	return true
+}
+
 // touchCache is the validity window for TouchPolicyCached.
 const touchCache = 15 * time.Second
 
-// touchIsCached reports whether key can sign using a cached touch. Only a
-// touch for a TouchPolicyCached key populates the cache; TouchPolicyAlways
-// touches do not.
+// touchIsCached reports whether key can sign using a cached touch. On YubiKeys,
+// only a touch for a TouchPolicyCached key populates the cache;
+// TouchPolicyAlways touches do not.
 func (c *Card) touchIsCached(key byte, s *slot) (bool, error) {
+	if s.touchPolicy == touchPolicyCached && c.fw.token2 {
+		return c.token2TouchIsCached()
+	}
 	if s.touchPolicy != touchPolicyCached || !c.touchCached {
 		return false, nil
 	}
@@ -663,6 +725,9 @@ func (c *Card) generate(p1, p2 byte, data []byte) ([]byte, uint16, error) {
 		return nil, swSecurityStatus, nil
 	}
 	if !validSlot(p2) {
+		if c.fw.token2 && (p2 == 0x99 || p2 == 0x96 || p2 == keyPUK) {
+			return nil, swIncorrectP1P2, nil
+		}
 		if p2 != 0x99 {
 			return nil, 0, notModeled("GENERATE ASYMMETRIC KEY PAIR in %#02x", p2)
 		}
@@ -680,6 +745,12 @@ func (c *Card) generate(p1, p2 byte, data []byte) ([]byte, uint16, error) {
 		return nil, 0, notModeled("GENERATE ASYMMETRIC KEY PAIR with data %x", data)
 	}
 	s := &slot{origin: originGenerated}
+	if c.fw.token2 {
+		if sw, err := token2Policies(s, p2, objs); err != nil || sw != swOK {
+			return nil, sw, err
+		}
+		objs = nil
+	}
 	for _, o := range objs {
 		if len(o.value) != 1 {
 			return nil, 0, notModeled("GENERATE ASYMMETRIC KEY PAIR with data %x", data)
@@ -743,6 +814,10 @@ func (f *Firmware) defaultPolicies(slot byte) (pin, touch byte) {
 	switch slot {
 	case 0x9a, 0x9d, 0x82, 0x85:
 		return pinPolicyOnce, touchPolicyNever
+	case 0x95:
+		if f.token2 {
+			return pinPolicyOnce, touchPolicyNever
+		}
 	case 0x9c:
 		return pinPolicyAlways, touchPolicyNever
 	case 0x9e:
@@ -759,6 +834,9 @@ func (c *Card) getData(p1, p2 byte, data []byte) ([]byte, uint16, error) {
 		return nil, 0, notModeled("GET DATA with parameters %#02x %#02x", p1, p2)
 	}
 	if bytes.Equal(data, []byte{0x5c, 0x01, 0x7e}) {
+		if c.fw.token2 {
+			return token2Discovery, swOK, nil
+		}
 		return discoveryObject, swOK, nil
 	}
 	if len(data) != 5 || data[0] != 0x5c || data[1] != 0x03 {
@@ -766,7 +844,22 @@ func (c *Card) getData(p1, p2 byte, data []byte) ([]byte, uint16, error) {
 	}
 	id := uint32(data[2])<<16 | uint32(data[3])<<8 | uint32(data[4])
 	if id == objectAttestation {
-		return encodeTLV(0x53, encodeTLV(0x70, c.attestCert)), swOK, nil
+		cert := encodeTLV(0x70, c.attestCert)
+		if c.fw.token2 {
+			cert = append(cert, 0x71, 0x01, 0x00, 0xfe, 0x00)
+		}
+		return encodeTLV(0x53, cert), swOK, nil
+	}
+	if c.fw.token2 {
+		if sw, err := token2Object(id); err != nil || sw != swOK {
+			return nil, sw, err
+		}
+		if id == 0x5fc123 && !c.pinVerified {
+			return nil, swSecurityStatus, nil
+		}
+		if id == objectCHUID && len(c.chuid) > 0 {
+			return encodeTLV(0x53, c.chuid), swOK, nil
+		}
 	}
 	if pinProtected[id] && !c.pinVerified {
 		return nil, swSecurityStatus, nil
@@ -792,11 +885,18 @@ func (c *Card) putData(p1, p2 byte, data []byte) ([]byte, uint16, error) {
 	if id == objectAttestation {
 		return nil, 0, notModeled("PUT DATA of the attestation certificate")
 	}
+	if c.fw.token2 && len(data) == 5 {
+		return nil, swWrongLength, nil
+	}
 	objs, err := parseTLVs(data[5:])
 	if err != nil || len(objs) != 1 || objs[0].tag != 0x53 {
 		return nil, swIncorrectData, nil
 	}
 	value := objs[0].value
+	if c.fw.token2 {
+		sw, err := c.token2PutObject(id, value)
+		return nil, sw, err
+	}
 
 	// Overwriting an object appends the new value at the end of storage and
 	// shifts subsequent objects down.
@@ -853,7 +953,19 @@ func objectSize(value []byte) int {
 	return 7 + len(encodeTLV(0x53, value))
 }
 
+// triesMetadata encodes the total and remaining tries for GET METADATA. Token2
+// keys return them in the reverse order.
+func (c *Card) triesMetadata(total, left int) []byte {
+	if c.fw.token2 {
+		return []byte{byte(left), byte(total)}
+	}
+	return []byte{byte(total), byte(left)}
+}
+
 func (c *Card) getMetadata(p1, p2 byte) ([]byte, uint16, error) {
+	if c.fw.token2 && (p1 != 0x00 || !token2HasMetadata(p2)) {
+		return nil, swIncorrectP1P2, nil
+	}
 	if p1 != 0x00 {
 		return nil, 0, notModeled("GET METADATA with parameter %#02x", p1)
 	}
@@ -870,29 +982,49 @@ func (c *Card) getMetadata(p1, p2 byte) ([]byte, uint16, error) {
 		out = append(out, encodeTLV(0x03, []byte{s.origin})...)
 		return append(out, encodeTLV(0x04, publicKeyData(pub))...)
 	}
+	factoryPIN, factoryPUK, _, tries := c.fw.defaults()
 	var out []byte
 	switch {
 	case p2 == keyManagement:
 		out = append(out, encodeTLV(0x01, []byte{c.managementAlg})...)
-		out = append(out, encodeTLV(0x02, []byte{0x00, touchPolicyNever})...)
+		if !c.fw.token2 {
+			out = append(out, encodeTLV(0x02, []byte{0x00, touchPolicyNever})...)
+		}
 		out = append(out, encodeTLV(0x05, flag(c.managementKeyIsDefault()))...)
 	case p2 == keyPIN:
 		out = append(out, encodeTLV(0x01, []byte{0xff})...)
-		out = append(out, encodeTLV(0x05, flag(c.pin == defaultPIN))...)
-		out = append(out, encodeTLV(0x06, []byte{maxTries, byte(c.pinTries)})...)
+		out = append(out, encodeTLV(0x05, flag(c.pin == factoryPIN))...)
+		out = append(out, encodeTLV(0x06, c.triesMetadata(tries, c.pinTries))...)
 	case p2 == keyPUK:
 		out = append(out, encodeTLV(0x01, []byte{0xff})...)
-		out = append(out, encodeTLV(0x05, flag(c.puk == defaultPUK))...)
-		out = append(out, encodeTLV(0x06, []byte{maxTries, byte(c.pukTries)})...)
+		out = append(out, encodeTLV(0x05, flag(c.puk == factoryPUK))...)
+		out = append(out, encodeTLV(0x06, c.triesMetadata(tries, c.pukTries))...)
 	case p2 == keyAttestation:
+		alg, pub := c.fw.attestationPublicKey()
+		origin := byte(originImported)
+		if c.fw.token2 {
+			origin = originGenerated
+		}
 		out = slotData(&slot{
-			alg:         algRSA2048,
+			alg:         alg,
 			pinPolicy:   pinPolicyOnce,
 			touchPolicy: touchPolicyNever,
-			origin:      originImported,
-		}, attestationKey().Public())
+			origin:      origin,
+		}, pub)
+	case c.fw.token2 && p2 == keyBiometric:
+		// Not an algorithm, but whether a fingerprint is accepted instead of the
+		// PIN. Models without a sensor answer too.
+		if c.fw.bio && c.bio.reset {
+			return nil, 0, notModeled("fingerprint metadata after a RESET")
+		}
+		return encodeTLV(0x01, flag(c.fw.bio)), swOK, nil
 	case validSlot(p2), p2 == 0x99:
 		s := c.slots[p2]
+		if s == nil && c.fw.token2 {
+			// Unlike on YubiKeys, this is not an error. It's the same for all slots,
+			// whether they never had a key or lost it to a RESET.
+			return encodeTLV(0x02, []byte{0x00, 0x00}), swOK, nil
+		}
 		if s == nil {
 			return nil, swReferenceDataMissing, nil
 		}
@@ -916,7 +1048,7 @@ func (c *Card) setManagementKey(p1, p2 byte, data []byte) ([]byte, uint16, error
 		if !c.fw.tdesManagementKey {
 			return nil, swIncorrectData, nil
 		}
-	case alg == alg3DES && len(key) == 16:
+	case alg == alg3DES && len(key) == 16, alg == algAES192 && len(key) == 16 && c.fw.token2:
 		return nil, swIncorrectData, nil
 	case alg == algAES128 && len(key) == 16, alg == algAES192 && len(key) == 24, alg == algAES256 && len(key) == 32:
 		if !c.fw.aesManagementKey {
