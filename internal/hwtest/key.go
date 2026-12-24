@@ -18,13 +18,19 @@ import (
 )
 
 // PIN is the PIN and PUK configured on idle test keys between test runs.
-const PIN = "testtest"
+const PIN = "hunter11"
+
+// token2TestKeys lists which of the testKeys are Token2 keys, by the last eight
+// digits of their serial number. The others must be YubiKeys, as a key of the
+// other maker that isn't a test key could have the same serial number.
+var token2TestKeys = []uint32{}
 
 // Key represents a connected, allowlisted hardware test YubiKey.
 type Key struct {
 	Serial  uint32
 	Version piv.Version
 	FIPS    bool
+	Token2  bool
 
 	reader  string
 	allowed []uint32
@@ -37,6 +43,9 @@ type Key struct {
 
 // String returns the key's firmware version and serial number.
 func (k *Key) String() string {
+	if k.Token2 {
+		return fmt.Sprintf("%d.%d.%d Token2 #%d", k.Version.Major, k.Version.Minor, k.Version.Patch, k.Serial)
+	}
 	if k.FIPS {
 		return fmt.Sprintf("%d.%d.%d FIPS #%d", k.Version.Major, k.Version.Minor, k.Version.Patch, k.Serial)
 	}
@@ -114,10 +123,10 @@ func (k *Key) reset(rest bool) error {
 	if !rest {
 		return nil
 	}
-	if err := yk.SetPIN(piv.DefaultPIN, PIN); err != nil {
+	if err := yk.SetPIN(yk.DefaultPIN(), PIN); err != nil {
 		return fmt.Errorf("hwtest: setting the PIN of key %v: %w", k, err)
 	}
-	if err := yk.SetPUK(piv.DefaultPUK, PIN); err != nil {
+	if err := yk.SetPUK(yk.DefaultPUK(), PIN); err != nil {
 		return fmt.Errorf("hwtest: setting the PUK of key %v: %w", k, err)
 	}
 	return nil
@@ -170,7 +179,8 @@ func enumerate(b piv.Backend, allowed []uint32) ([]*Key, error) {
 			yk.Close()
 			return nil, fmt.Errorf("hwtest: reader %q: reading the serial number: %w: %w", reader, err, errNotTestKey)
 		}
-		if !slices.Contains(allowed, serial) {
+		// Token2 and YubiKey serial numbers can overlap.
+		if !slices.Contains(allowed, serial) || slices.Contains(token2TestKeys, serial) != yk.Token2() {
 			yk.Close()
 			return nil, fmt.Errorf("hwtest: reader %q: YubiKey with serial number %d: %w", reader, serial, errNotTestKey)
 		}
@@ -183,14 +193,15 @@ func enumerate(b piv.Backend, allowed []uint32) ([]*Key, error) {
 			yk.Close()
 			return nil, fmt.Errorf("hwtest: reader %q: %w", reader, err)
 		}
+		token2 := yk.Token2()
 		fips, err := isFIPS(yk)
 		yk.Close()
 		if err != nil {
 			return nil, fmt.Errorf("hwtest: reader %q: checking FIPS status: %w", reader, err)
 		}
 
-		k := &Key{Serial: serial, Version: version, FIPS: fips, reader: reader, allowed: allowed}
-		k.backend = &guard{b: b, reader: reader, serial: serial, creds: &k.creds}
+		k := &Key{Serial: serial, Version: version, FIPS: fips, Token2: token2, reader: reader, allowed: allowed}
+		k.backend = &guard{b: b, reader: reader, serial: serial, token2: token2, creds: &k.creds}
 		keys = append(keys, k)
 	}
 	return keys, nil

@@ -78,7 +78,7 @@ func TestEntryPlaintext(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := rawObject(binding(t, pub), rawEntry("example.com/a", 0, []byte("first")))
-		if got := readObject(t, yk, 0x5fa182); !bytes.Equal(got, want) {
+		if got := readObject(t, yk, objectID(yk, slot(t, 0x82))); !bytes.Equal(got, want) {
 			t.Errorf("the object is\n%x, want\n%x", got, want)
 		}
 		wantEntry(t, yk, s, pub, "example.com/a", "first", false)
@@ -102,7 +102,7 @@ func TestEntryPlaintext(t *testing.T) {
 		}
 		wantEntry(t, yk, s2, pub2, "example.com/a", "other slot", false)
 		wantEntry(t, yk, s, pub, "example.com/a", "changed", false)
-		readObject(t, yk, 0x5fa195)
+		readObject(t, yk, objectID(yk, slot(t, 0x95)))
 
 		if err := writeEntry(yk, make([]byte, 24), s, pub, "example.com/a", []byte("x"), false); err == nil {
 			t.Error("SetEntry worked with a wrong management key")
@@ -140,14 +140,14 @@ func TestEntrySealed(t *testing.T) {
 		if len(iris) != 36 || !bytes.Equal(iris[:4], []byte{0xe1, 0x22, 0xc1, 0x20}) {
 			t.Fatalf("the Iris object is %x", iris)
 		}
-		obj := readObject(t, yk, 0x5fa182)
-		sealed := openByHand(t, iris[4:], obj, 0x5fa182, pub, name, "secret")
+		obj := readObject(t, yk, objectID(yk, slot(t, 0x82)))
+		sealed := openByHand(t, iris[4:], obj, objectID(yk, slot(t, 0x82)), pub, name, "secret")
 
 		// Subsequent sealed entries reuse the sealing key with fresh nonces.
 		if err := writeEntry(yk, mk, s, pub, name, []byte("secret"), true); err != nil {
 			t.Fatal(err)
 		}
-		if again := readObject(t, yk, 0x5fa182); bytes.Equal(again, obj) {
+		if again := readObject(t, yk, objectID(yk, slot(t, 0x82))); bytes.Equal(again, obj) {
 			t.Error("sealing the same value twice gives the same object")
 		}
 		s2 := slot(t, 0x83)
@@ -163,28 +163,28 @@ func TestEntrySealed(t *testing.T) {
 		}
 		wantEntry(t, yk, s, pub, name, "secret", true)
 		wantEntry(t, yk, s2, pub2, name, "secret 2", true)
-		openByHand(t, iris[4:], readObject(t, yk, 0x5fa183), 0x5fa183, pub2, name, "secret 2")
+		openByHand(t, iris[4:], readObject(t, yk, objectID(yk, slot(t, 0x83))), objectID(yk, slot(t, 0x83)), pub2, name, "secret 2")
 
 		// Moving or renaming a sealed entry must fail AEAD authentication.
-		other := readObject(t, yk, 0x5fa183)
+		other := readObject(t, yk, objectID(yk, slot(t, 0x83)))
 		moved := rawObject(binding(t, pub2), rawEntry(name, 1, sealed))
-		if err := yk.SetObject(mk, 0x5fa183, moved); err != nil {
+		if err := yk.SetObject(mk, objectID(yk, slot(t, 0x83)), moved); err != nil {
 			t.Fatal(err)
 		}
 		if got, _, err := readEntry(yk, s2, pub2, name); err == nil || errors.Is(err, ErrNotFound) {
 			t.Errorf("an entry sealed for another slot opens: %q, %v", got, err)
 		}
-		if err := yk.SetObject(mk, 0x5fa183, other); err != nil {
+		if err := yk.SetObject(mk, objectID(yk, slot(t, 0x83)), other); err != nil {
 			t.Fatal(err)
 		}
 		renamed := rawObject(binding(t, pub), rawEntry("example.com/other", 1, sealed))
-		if err := yk.SetObject(mk, 0x5fa182, renamed); err != nil {
+		if err := yk.SetObject(mk, objectID(yk, slot(t, 0x82)), renamed); err != nil {
 			t.Fatal(err)
 		}
 		if got, _, err := readEntry(yk, s, pub, "example.com/other"); err == nil || errors.Is(err, ErrNotFound) {
 			t.Errorf("an entry sealed under another name opens: %q, %v", got, err)
 		}
-		if err := yk.SetObject(mk, 0x5fa182, obj); err != nil {
+		if err := yk.SetObject(mk, objectID(yk, slot(t, 0x82)), obj); err != nil {
 			t.Fatal(err)
 		}
 		wantEntry(t, yk, s, pub, name, "secret", true)
@@ -265,7 +265,7 @@ func TestOtherWriters(t *testing.T) {
 		// reserved type.
 		unknown := rawEntry("example.com/unknown", 0, []byte("keep me"))
 		reserved := rawEntry("example.com/reserved", 7, []byte("and me"))
-		if err := yk.SetObject(mk, 0x5fa182, rawObject(binding(t, pub), unknown, reserved)); err != nil {
+		if err := yk.SetObject(mk, objectID(yk, slot(t, 0x82)), rawObject(binding(t, pub), unknown, reserved)); err != nil {
 			t.Fatal(err)
 		}
 		wantEntry(t, yk, s, pub, "example.com/unknown", "keep me", false)
@@ -280,7 +280,7 @@ func TestOtherWriters(t *testing.T) {
 		if got := readObject(t, yk, irisID); !bytes.Equal(got, iris) {
 			t.Error("SetEntry changed an Iris object that had a sealing key")
 		}
-		obj := readObject(t, yk, 0x5fa182)
+		obj := readObject(t, yk, objectID(yk, slot(t, 0x82)))
 		prefix := rawObject(binding(t, pub), unknown, reserved)
 		if !bytes.HasPrefix(obj, prefix) {
 			t.Errorf("SetEntry didn't keep the entries it doesn't know:\n%x", obj)
@@ -319,7 +319,7 @@ func TestUnusable(t *testing.T) {
 
 		// An object bound to another slot key is treated as absent and replaced on write.
 		stale := rawObject(make([]byte, 32), good)
-		if err := yk.SetObject(mk, 0x5fa182, stale); err != nil {
+		if err := yk.SetObject(mk, objectID(yk, slot(t, 0x82)), stale); err != nil {
 			t.Fatal(err)
 		}
 		wantNoEntry(t, yk, s, pub, "example.com/a")
@@ -331,14 +331,14 @@ func TestUnusable(t *testing.T) {
 
 		// Non-piv-data objects must never be overwritten.
 		foreign := []byte("something else entirely, of some other tool")
-		if err := yk.SetObject(mk, 0x5fa182, foreign); err != nil {
+		if err := yk.SetObject(mk, objectID(yk, slot(t, 0x82)), foreign); err != nil {
 			t.Fatal(err)
 		}
 		wantNoEntry(t, yk, s, pub, "example.com/a")
 		if err := writeEntry(yk, mk, s, pub, "example.com/a", []byte("a"), false); err == nil {
 			t.Error("SetEntry replaced an object that is not piv-data")
 		}
-		if got := readObject(t, yk, 0x5fa182); !bytes.Equal(got, foreign) {
+		if got := readObject(t, yk, objectID(yk, slot(t, 0x82))); !bytes.Equal(got, foreign) {
 			t.Error("SetEntry changed an object that is not piv-data")
 		}
 
@@ -353,7 +353,7 @@ func TestUnusable(t *testing.T) {
 			"trailing data":               append(rawObject(b, good), 0),
 		}
 		for what, data := range malformed {
-			if err := yk.SetObject(mk, 0x5fa182, data); err != nil {
+			if err := yk.SetObject(mk, objectID(yk, slot(t, 0x82)), data); err != nil {
 				t.Fatal(err)
 			}
 			if got, _, err := readEntry(yk, s, pub, "example.com/a"); err == nil || errors.Is(err, ErrNotFound) {
@@ -362,13 +362,13 @@ func TestUnusable(t *testing.T) {
 			if err := writeEntry(yk, mk, s, pub, "example.com/b", []byte("b"), false); err == nil {
 				t.Errorf("an object with %s: SetEntry worked", what)
 			}
-			if got := readObject(t, yk, 0x5fa182); !bytes.Equal(got, data) {
+			if got := readObject(t, yk, objectID(yk, slot(t, 0x82))); !bytes.Equal(got, data) {
 				t.Errorf("an object with %s: SetEntry changed it", what)
 			}
 		}
 
 		// Malformed or foreign Iris objects must not be modified.
-		if err := yk.SetObject(mk, 0x5fa182, rawObject(b, good)); err != nil {
+		if err := yk.SetObject(mk, objectID(yk, slot(t, 0x82)), rawObject(b, good)); err != nil {
 			t.Fatal(err)
 		}
 		k := make([]byte, 32)

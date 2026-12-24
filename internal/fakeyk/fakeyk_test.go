@@ -38,6 +38,9 @@ func TestNotModeled(t *testing.T) {
 			{0x80, insGetVersion, 0x00, 0x00, 0x00},   // unsupported CLA
 			{0x00, insSelect, 0x04, 0x00, 0x02, 1, 2}, // unmodeled AID
 		} {
+			if fw.Token2() && cmd[0] == 0x00 && (cmd[1] == insReset || cmd[1] == insMoveKey || cmd[1] == insGetResponse || cmd[1] == insVerify) {
+				continue // Token2 keys refuse these, see TestToken2Refused
+			}
 			if resp, err := conn.Transmit(cmd); !errors.Is(err, ErrNotModeled) {
 				t.Errorf("firmware %v: % x: got % x, %v, want ErrNotModeled", fw, cmd, resp, err)
 			}
@@ -280,7 +283,7 @@ func TestUnplug(t *testing.T) {
 		}
 
 		yk := open()
-		if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+		if err := yk.VerifyPIN(yk.DefaultPIN()); err != nil {
 			t.Fatal(err)
 		}
 		if !verified(yk) {

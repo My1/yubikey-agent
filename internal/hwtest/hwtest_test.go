@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -62,20 +63,28 @@ func untouched(t *testing.T, card *fakeyk.Card) {
 	t.Helper()
 	yk := open(t, fakeyk.NewBackend(card))
 	defer yk.Close()
-	if n, err := yk.Retries(); err != nil || n != 3 {
-		t.Errorf("the card has %d PIN tries left (%v), want 3", n, err)
+	if n, err := yk.Retries(); err != nil || n != tries(yk) {
+		t.Errorf("the card has %d PIN tries left (%v), want %d", n, err, tries(yk))
 	}
-	if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+	if err := yk.VerifyPIN(yk.DefaultPIN()); err != nil {
 		t.Errorf("the card doesn't have the default PIN: %v", err)
 	}
 	checkDefaultPUK(t, yk)
+}
+
+// tries returns the number of PIN tries of yk.
+func tries(yk *piv.YubiKey) int {
+	if yk.Token2() {
+		return 6
+	}
+	return 3
 }
 
 func checkDefaultPUK(t *testing.T, yk *piv.YubiKey) {
 	t.Helper()
 	// Newer FIPS keys won't let us set the PUK to its factory default.
 	if isDef, err := yk.PUKDefault(); errors.Is(err, errors.ErrUnsupported) {
-		if err := yk.SetPUK(piv.DefaultPUK, piv.DefaultPUK); err != nil {
+		if err := yk.SetPUK(yk.DefaultPUK(), yk.DefaultPUK()); err != nil {
 			t.Errorf("the card doesn't have the default PUK: %v", err)
 		}
 	} else if err != nil || !isDef {
@@ -86,10 +95,10 @@ func checkDefaultPUK(t *testing.T, yk *piv.YubiKey) {
 func TestGuard(t *testing.T) {
 	eachFirmware(t, func(t *testing.T, fw *fakeyk.Firmware) {
 		card := fakeyk.NewTest(t, fw, testKey)
-		yk := open(t, &guard{b: fakeyk.NewBackend(card), serial: testKey})
+		yk := open(t, &guard{b: fakeyk.NewBackend(card), serial: testKey, token2: fw.Token2()})
 
 		// Before reading the serial number, read-only commands succeed.
-		if n, err := yk.Retries(); err != nil || n != 3 {
+		if n, err := yk.Retries(); err != nil || n != fw.MaxTries() {
 			t.Errorf("Retries() = %d, %v", n, err)
 		}
 		if _, err := yk.Certificate(piv.SlotAuthentication); !errors.Is(err, piv.ErrNotFound) {
@@ -102,13 +111,13 @@ func TestGuard(t *testing.T) {
 		if err := yk.Reset(); err == nil || !strings.Contains(err.Error(), "not sending") {
 			t.Errorf("Reset before the serial number: %v", err)
 		}
-		if _, err := yk.GenerateKey(piv.DefaultManagementKey, piv.SlotAuthentication, testSlotKey); err == nil {
+		if _, err := yk.GenerateKey(yk.DefaultManagementKey(), piv.SlotAuthentication, testSlotKey); err == nil {
 			t.Error("GenerateKey before the serial number worked")
 		}
 		yk.Close()
 		untouched(t, card)
 
-		yk = open(t, &guard{b: fakeyk.NewBackend(card), serial: testKey})
+		yk = open(t, &guard{b: fakeyk.NewBackend(card), serial: testKey, token2: fw.Token2()})
 		if serial, err := yk.Serial(); err != nil || serial != testKey {
 			t.Fatalf("Serial() = %d, %v", serial, err)
 		}
@@ -124,7 +133,7 @@ func TestGuard(t *testing.T) {
 func TestGuardOtherCard(t *testing.T) {
 	eachFirmware(t, func(t *testing.T, fw *fakeyk.Firmware) {
 		card := fakeyk.NewTest(t, fw, otherKey)
-		yk := open(t, &guard{b: fakeyk.NewBackend(card), serial: testKey})
+		yk := open(t, &guard{b: fakeyk.NewBackend(card), serial: testKey, token2: fw.Token2()})
 
 		if _, err := yk.Serial(); err == nil || !strings.Contains(err.Error(), "refusing") {
 			t.Errorf("Serial() of another card: %v", err)
@@ -243,6 +252,45 @@ func TestReadOnlyCommands(t *testing.T) {
 	}
 }
 
+// setToken2TestKeys replaces token2TestKeys for the duration of the test.
+func setToken2TestKeys(t *testing.T, serials ...uint32) {
+	old := token2TestKeys
+	t.Cleanup(func() { token2TestKeys = old })
+	token2TestKeys = serials
+}
+
+// TestSameSerial verifies that a YubiKey with the serial number of a Token2 test
+// key is not taken for it, neither when listing keys nor when it replaces one,
+// and that a Token2 key is not taken for a YubiKey when listing keys.
+func TestSameSerial(t *testing.T) {
+	const serial = testKey
+	setToken2TestKeys(t, serial)
+	allowed := []uint32{serial}
+	token2 := fakeyk.NewTest(t, fakeyk.FirmwareToken2R34, serial)
+	keys, err := enumerate(fakeyk.NewBackend(token2), allowed)
+	if err != nil || len(keys) != 1 || !keys[0].Token2 || keys[0].String() != "5.112.0 Token2 #11111111" {
+		t.Errorf("enumerate() with the Token2 key = %v, %v", keys, err)
+	}
+
+	yubikey := fakeyk.NewTest(t, fakeyk.Firmware571, serial)
+	if keys, err := enumerate(fakeyk.NewBackend(yubikey), allowed); !errors.Is(err, errNotTestKey) || keys != nil {
+		t.Errorf("enumerate() with a YubiKey = %v, %v", keys, err)
+	}
+	setToken2TestKeys(t)
+	if keys, err := enumerate(fakeyk.NewBackend(token2), allowed); !errors.Is(err, errNotTestKey) || keys != nil {
+		t.Errorf("enumerate() with a Token2 key in place of a YubiKey = %v, %v", keys, err)
+	}
+	yk := open(t, &guard{b: fakeyk.NewBackend(yubikey), serial: serial, token2: true})
+	if _, err := yk.Serial(); err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Errorf("Serial() of a YubiKey: %v", err)
+	}
+	if err := yk.Reset(); err == nil {
+		t.Error("Reset of a YubiKey worked")
+	}
+	yk.Close()
+	untouched(t, yubikey)
+}
+
 func TestEnumerate(t *testing.T) {
 	a := fakeyk.NewTest(t, fakeyk.Firmware437, testKey)
 	b := fakeyk.NewTest(t, fakeyk.Firmware571, testKey+1)
@@ -314,6 +362,9 @@ func TestKeyBackend(t *testing.T) {
 
 func TestReset(t *testing.T) {
 	eachFirmware(t, func(t *testing.T, fw *fakeyk.Firmware) {
+		if fw.Token2() {
+			setToken2TestKeys(t, testKey)
+		}
 		card := fakeyk.NewTest(t, fw, testKey)
 		keys, err := enumerate(fakeyk.NewBackend(card), []uint32{testKey})
 		if err != nil {
@@ -323,20 +374,20 @@ func TestReset(t *testing.T) {
 		credentials := func() string { return k.creds.String() }
 
 		yk := k.Open(t)
-		if err := yk.SetPIN(piv.DefaultPIN, "abcdefgh"); err != nil {
+		if err := yk.SetPIN(yk.DefaultPIN(), "abcdefg1"); err != nil {
 			t.Fatal(err)
 		}
 		slotKey := testSlotKey
 		wantPUK := "unknown"
 		if isFIPS57(fw) {
-			if err := yk.SetPUK(piv.DefaultPUK, "abcdefgh"); err != nil {
+			if err := yk.SetPUK(yk.DefaultPUK(), "abcdefg1"); err != nil {
 				t.Fatal(err)
 			}
 			slotKey.PINPolicy = piv.PINPolicyOnce
-			wantPUK = `"abcdefgh"`
+			wantPUK = `"abcdefg1"`
 		}
 		key := bytes.Repeat([]byte{0x42}, 24)
-		if err := yk.SetManagementKey(piv.DefaultManagementKey, key); err != nil {
+		if err := yk.SetManagementKey(yk.DefaultManagementKey(), key); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := yk.GenerateKey(key, piv.SlotAuthentication, slotKey); err != nil {
@@ -344,7 +395,7 @@ func TestReset(t *testing.T) {
 		}
 		yk.Close()
 
-		want := `PIN "abcdefgh", PUK ` + wantPUK + `, management key 424242424242424242424242424242424242424242424242`
+		want := `PIN "abcdefg1", PUK ` + wantPUK + `, management key 424242424242424242424242424242424242424242424242`
 		if got := credentials(); got != want {
 			t.Errorf("credentials after the changes:\n%s\nwant:\n%s", got, want)
 		}
@@ -358,7 +409,7 @@ func TestReset(t *testing.T) {
 			t.Errorf("finish after a failure printed:\n%s", out.String())
 		}
 		yk = k.Open(t)
-		if err := yk.VerifyPIN("abcdefgh"); err != nil {
+		if err := yk.VerifyPIN("abcdefg1"); err != nil {
 			t.Errorf("the PIN after a failure: %v", err)
 		}
 		yk.Close()
@@ -380,16 +431,16 @@ func TestReset(t *testing.T) {
 		}
 		if isFIPS57(fw) {
 			// A default management key prevents generation on these cards.
-			err = yk.AuthenticateManagementKey(piv.DefaultManagementKey)
+			err = yk.AuthenticateManagementKey(yk.DefaultManagementKey())
 		} else {
-			_, err = yk.GenerateKey(piv.DefaultManagementKey, piv.SlotAuthentication, testSlotKey)
+			_, err = yk.GenerateKey(yk.DefaultManagementKey(), piv.SlotAuthentication, testSlotKey)
 		}
 		if err != nil {
 			t.Errorf("the management key of a key at rest: %v", err)
 		}
 		yk.Close()
 
-		want = `PIN "testtest", PUK "testtest", management key 010203040506070801020304050607080102030405060708`
+		want = fmt.Sprintf(`PIN "hunter11", PUK "hunter11", management key %x`, yk.DefaultManagementKey())
 		if got := credentials(); got != want {
 			t.Errorf("credentials at rest:\n%s\nwant:\n%s", got, want)
 		}
@@ -445,17 +496,17 @@ func TestCompare(t *testing.T) {
 		if err := yk.VerifyPIN(wrongPIN); err == nil {
 			t.Fatal("VerifyPIN with the wrong PIN worked")
 		}
-		pin, mk, slotKey := piv.DefaultPIN, piv.DefaultManagementKey, testSlotKey
+		pin, mk, slotKey := yk.DefaultPIN(), yk.DefaultManagementKey(), testSlotKey
 		if isFIPS57(card.Firmware()) {
 			pin = PIN
-			if err := yk.SetPIN(piv.DefaultPIN, pin); err != nil {
+			if err := yk.SetPIN(yk.DefaultPIN(), pin); err != nil {
 				t.Fatal(err)
 			}
-			if err := yk.SetPUK(piv.DefaultPUK, PIN); err != nil {
+			if err := yk.SetPUK(yk.DefaultPUK(), PIN); err != nil {
 				t.Fatal(err)
 			}
 			mk = bytes.Repeat([]byte{0x42}, 24)
-			if err := yk.SetManagementKey(piv.DefaultManagementKey, mk); err != nil {
+			if err := yk.SetManagementKey(yk.DefaultManagementKey(), mk); err != nil {
 				t.Fatal(err)
 			}
 			slotKey.PINPolicy = piv.PINPolicyOnce
@@ -506,7 +557,8 @@ func TestCompare(t *testing.T) {
 		}
 		yk.Close()
 		err = Compare(key, run(t, card, "000000"))
-		if err == nil || !strings.Contains(err.Error(), "the key answered 63c2, and the fake 63c1") {
+		want := fmt.Sprintf("the key answered 63c%d, and the fake 63c%d", fw.MaxTries()-1, fw.MaxTries()-2)
+		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("a card with a PIN try less: %v", err)
 		}
 	})

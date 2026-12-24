@@ -32,10 +32,10 @@ func TestHardwareReset(t *testing.T) {
 		t.Run(k.String(), func(t *testing.T) {
 			k.Reset(t)
 			yk := k.Open(t)
-			if n, err := yk.Retries(); err != nil || n != 3 {
+			if n, err := yk.Retries(); err != nil || n != k.firmware().MaxTries() {
 				t.Errorf("Retries() = %d, %v", n, err)
 			}
-			if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+			if err := yk.VerifyPIN(yk.DefaultPIN()); err != nil {
 				t.Errorf("the default PIN: %v", err)
 			}
 			checkDefaultPUK(t, yk)

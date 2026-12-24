@@ -330,7 +330,7 @@ func testMultiSetup(t *testing.T, es []*env) {
 		t.Fatalf("setup with %d YubiKeys: %v\n%s", len(es), err, out)
 	}
 	for _, e := range es {
-		e.unchanged(piv.DefaultPIN, piv.DefaultPUK)
+		e.unchanged(e.defaultCredentials())
 	}
 }
 

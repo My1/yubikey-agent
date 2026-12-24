@@ -697,7 +697,7 @@ func (a *Agent) unlockCard(c *card, key ssh.PublicKey) (ssh.AlgorithmSigner, piv
 		// processes can use the YubiKey.
 		c.yk.End()
 		if retries == 0 {
-			return nil, 0, a.pinBlocked()
+			return nil, 0, a.pinBlocked(c.yk)
 		}
 		pin, err := a.getPIN(c, retries)
 		if err != nil {
@@ -736,7 +736,7 @@ func (a *Agent) unlockCard(c *card, key ssh.PublicKey) (ssh.AlgorithmSigner, piv
 		}
 		a.wrongPIN[c.serial] = true
 		if wrong.Retries == 0 {
-			return nil, 0, a.pinBlocked()
+			return nil, 0, a.pinBlocked(c.yk)
 		}
 		log.Printf("Wrong PIN for the YubiKey, %d tries left.", wrong.Retries)
 		rejected = append(rejected, pin)
@@ -758,11 +758,12 @@ func pinRetries(yk *piv.YubiKey, st piv.PINStatus) int {
 	}
 	return -1
 }
-func (a *Agent) pinBlocked() error {
+
+func (a *Agent) pinBlocked(yk *piv.YubiKey) error {
 	log.Println("The PIN of the YubiKey is blocked after too many wrong tries.")
 	log.Println("Unblock it with the PUK, which yubikey-agent -setup set to the same value as the PIN:")
-	log.Println("    ykman piv access unblock-pin")
-	a.showNotification("The YubiKey PIN is blocked after too many wrong tries. Unblock it with the PUK: ykman piv access unblock-pin")
+	log.Println("    " + unblockCommand(yk))
+	a.showNotification("The YubiKey PIN is blocked after too many wrong tries. Unblock it with the PUK: " + unblockCommand(yk))
 	return errors.New("the PIN of the YubiKey is blocked")
 }
 
@@ -833,6 +834,9 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 		if st, serr := c.yk.PINStatus(); serr == nil && st.Verified {
 			return nil, fmt.Errorf("the YubiKey was not touched in time: %w", err)
 		}
+	}
+	if errors.Is(err, piv.ErrNotTouched) {
+		return nil, fmt.Errorf("the key was not touched in time: %w", err)
 	}
 	return sig, err
 }

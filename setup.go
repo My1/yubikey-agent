@@ -92,10 +92,15 @@ const wipeAdvice = "If you want to wipe all PIV keys and start fresh,\n" +
 
 // errCredential formats a failed PIN or PUK change: non-authentication errors
 // mean the card rejected the new value (e.g. FIPS length rules).
-func errCredential(what string, err error) error {
+func errCredential(yk *piv.YubiKey, what string, err error) error {
 	var wrong piv.AuthErr
 	if errors.As(err, &wrong) {
 		return fmt.Errorf("Failed to change the %s: %w", what, err)
+	}
+	if yk.Token2() {
+		return fmt.Errorf("‼️  This Token2 key did not accept the new %s\n"+
+			"\n"+
+			"It refuses simple ones. Mix letters and numbers. (%v)", what, err)
 	}
 	return fmt.Errorf("‼️  This YubiKey did not accept the new %s\n"+
 		"\n"+
@@ -118,11 +123,21 @@ var errCrashed = errors.New("‼️  The YubiKey stopped answering while setup r
 
 var errNoKeys = errors.New("‼️  This YubiKey doesn't support any of the keys that yubikey-agent uses")
 
-var errBlocked = errors.New("‼️  The PIN of this YubiKey is blocked after too many wrong tries\n" +
-	"\n" +
-	"Unblock it with the PUK, which setup made the same as the PIN:\n" +
-	"\n" +
-	"    ykman piv access unblock-pin")
+func errBlocked(yk *piv.YubiKey) error {
+	return errors.New("‼️  The PIN of this YubiKey is blocked after too many wrong tries\n" +
+		"\n" +
+		"Unblock it with the PUK, which setup made the same as the PIN:\n" +
+		"\n" +
+		"    " + unblockCommand(yk))
+}
+
+// unblockCommand returns the command that unblocks the PIN with the PUK.
+func unblockCommand(yk *piv.YubiKey) string {
+	if yk.Token2() {
+		return "token2-piv-tool -a unblock-pin"
+	}
+	return "ykman piv access unblock-pin"
+}
 
 type setupState int
 
@@ -154,7 +169,7 @@ func inspect(yk *piv.YubiKey, weak bool, retries int) (setupState, []*cardKey, e
 	// Check DefaultManagementKey first: it never consumes a retry, and a card
 	// with a non-default management key likely has a non-default PIN too
 	// (avoiding a PIN probe on firmware < 5.3).
-	err = yk.AuthenticateManagementKey(piv.DefaultManagementKey)
+	err = yk.AuthenticateManagementKey(yk.DefaultManagementKey())
 	switch {
 	case errors.Is(err, piv.ErrSecurityStatus):
 		return setupPartial, keys, nil
@@ -188,7 +203,7 @@ func defaultPIN(yk *piv.YubiKey, retries int) (bool, error) {
 	if retries == 1 {
 		return false, nil
 	}
-	err = yk.VerifyPIN(piv.DefaultPIN)
+	err = yk.VerifyPIN(yk.DefaultPIN())
 	var wrong piv.AuthErr
 	if errors.As(err, &wrong) {
 		return false, nil
@@ -434,9 +449,14 @@ func printKeys(out, keyOut io.Writer, keys []*cardKey) {
 }
 
 // choosePIN prompts the user to enter and confirm a new PIN.
-func choosePIN(out io.Writer, readPIN func() ([]byte, error)) ([]byte, error) {
-	fmt.Fprintln(out, "🔐 The PIN is up to 8 numbers, letters, or symbols. Not just numbers!")
-	fmt.Fprintln(out, "❌ The keys will be lost if the PIN and PUK are locked after 3 incorrect tries.")
+func choosePIN(yk *piv.YubiKey, out io.Writer, readPIN func() ([]byte, error)) ([]byte, error) {
+	if yk.Token2() {
+		fmt.Fprintln(out, "🔐 The PIN is 8 numbers, letters, or symbols. Mix at least two of those!")
+		fmt.Fprintln(out, "❌ The keys will be lost if the PIN and PUK are locked after 6 incorrect tries.")
+	} else {
+		fmt.Fprintln(out, "🔐 The PIN is up to 8 numbers, letters, or symbols. Not just numbers!")
+		fmt.Fprintln(out, "❌ The keys will be lost if the PIN and PUK are locked after 3 incorrect tries.")
+	}
 	fmt.Fprintln(out, "")
 	fmt.Fprint(out, "Choose a new PIN/PUK: ")
 	pin, err := readPIN()
@@ -446,6 +466,10 @@ func choosePIN(out io.Writer, readPIN func() ([]byte, error)) ([]byte, error) {
 	}
 	if len(pin) < 6 || len(pin) > 8 {
 		return nil, errors.New("The PIN needs to be 6-8 characters.")
+	}
+	// The PUK is set to the same value, and on Token2 keys it can't be shorter.
+	if yk.Token2() && len(pin) != 8 {
+		return nil, errors.New("The PIN needs to be 8 characters on Token2 keys.")
 	}
 	fmt.Fprint(out, "Repeat PIN/PUK: ")
 	repeat, err := readPIN()
@@ -491,14 +515,14 @@ func setPUK(yk *piv.YubiKey, pin string, ours bool, out io.Writer) (changed, bli
 // If the PUK is not the default, SetPUK consumes a retry and tryPUK prints
 // pukNotice to out. Must be called inside a transaction.
 func tryPUK(yk *piv.YubiKey, pin string, out io.Writer) (changed bool, err error) {
-	err = yk.SetPUK(piv.DefaultPUK, pin)
+	err = yk.SetPUK(yk.DefaultPUK(), pin)
 	var wrong piv.AuthErr
 	if errors.As(err, &wrong) {
 		fmt.Fprintln(out, pukNotice)
 		return false, nil
 	}
 	if err != nil {
-		return false, errCredential("PUK", err)
+		return false, errCredential(yk, "PUK", err)
 	}
 	return true, nil
 }
@@ -523,7 +547,7 @@ func enterPIN(yk *piv.YubiKey, out io.Writer, readPIN func() ([]byte, error)) ([
 		case retries < 0:
 			fmt.Fprint(out, "PIN: ")
 		case retries == 0:
-			return nil, errBlocked
+			return nil, errBlocked(yk)
 		default:
 			fmt.Fprintf(out, "PIN (%d tries left): ", retries)
 		}
@@ -579,7 +603,7 @@ func completeSetup(yk *piv.YubiKey, weak, defaultPIN, ours bool, out io.Writer, 
 		return nil, fmt.Errorf("Failed to read the firmware version: %w", err)
 	}
 
-	pin := []byte(piv.DefaultPIN)
+	pin := []byte(yk.DefaultPIN())
 	if defaultPIN {
 		if _, err := beginYK(yk); err != nil {
 			return nil, fmt.Errorf("Failed to access the YubiKey: %w", err)
@@ -592,7 +616,7 @@ func completeSetup(yk *piv.YubiKey, weak, defaultPIN, ours bool, out io.Writer, 
 	}
 
 	// Another tool may have stored a management key while leaving the default PIN.
-	newPIN := string(pin) == piv.DefaultPIN
+	newPIN := string(pin) == yk.DefaultPIN()
 	if newPIN {
 		yk.End()
 		if !defaultPIN {
@@ -601,16 +625,16 @@ func completeSetup(yk *piv.YubiKey, weak, defaultPIN, ours bool, out io.Writer, 
 			fmt.Fprintln(out, "")
 		}
 		var err error
-		if pin, err = choosePIN(out, readPIN); err != nil {
+		if pin, err = choosePIN(yk, out, readPIN); err != nil {
 			return nil, err
 		}
 		if _, err := beginYK(yk); err != nil {
 			return nil, fmt.Errorf("Failed to access the YubiKey: %w", err)
 		}
 		// Change the PIN first so a rejected new PIN leaves the card unmodified.
-		if err := yk.SetPIN(piv.DefaultPIN, string(pin)); err != nil {
+		if err := yk.SetPIN(yk.DefaultPIN(), string(pin)); err != nil {
 			yk.End()
-			return nil, errCredential("PIN", err)
+			return nil, errCredential(yk, "PIN", err)
 		}
 	}
 	defer yk.End()
@@ -670,10 +694,10 @@ func finishSetup(yk *piv.YubiKey, weak bool, pin string, newPIN, ours bool, out 
 	// flag, which other tools may omit). Otherwise fall back to
 	// DefaultManagementKey, which may still be active if no tool rotated it or
 	// if an earlier setup was interrupted after storing a key.
-	current := piv.DefaultManagementKey
+	current := yk.DefaultManagementKey()
 	if m.ManagementKey != nil && yk.AuthenticateManagementKey(*m.ManagementKey) == nil {
 		current = *m.ManagementKey
-	} else if err := yk.AuthenticateManagementKey(piv.DefaultManagementKey); errors.Is(err, piv.ErrSecurityStatus) {
+	} else if err := yk.AuthenticateManagementKey(yk.DefaultManagementKey()); errors.Is(err, piv.ErrSecurityStatus) {
 		return nil, errManagementKey
 	} else if err != nil {
 		return nil, fmt.Errorf("Failed to check the Management Key: %w", err)

@@ -106,11 +106,12 @@ func pair(t *testing.T, keys []*Key, test func(t *testing.T, cs []Card)) error {
 	return errors.Join(errs...)
 }
 
-// firmware returns the fakeyk profile matching k's version and FIPS mode,
-// or nil if none exists.
+// firmware returns the fakeyk profile matching k's version, FIPS mode, and maker,
+// or nil if none exists. A Token2 Bio key would get the profile without
+// biometrics, but none is among the test keys.
 func (k *Key) firmware() *fakeyk.Firmware {
 	for _, fw := range fakeyk.Firmwares() {
-		if fw.Version() == k.Version && fw.FIPS() == k.FIPS {
+		if fw.Version() == k.Version && fw.FIPS() == k.FIPS && fw.Token2() == k.Token2 {
 			return fw
 		}
 	}

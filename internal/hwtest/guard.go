@@ -12,7 +12,7 @@
 //
 //	go test -tags hardware -count=1 -p 1 ./...
 //
-// Three independent safeguards protect non-test YubiKeys:
+// Three independent safeguards protect non-test keys:
 //
 //  1. Startup gate: before any test runs, every connected USB YubiKey and
 //     smart card reader must match an allowlisted test key serial number, and
@@ -38,6 +38,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 
 	"filippo.io/yubikey-agent/internal/piv"
 )
@@ -63,6 +64,10 @@ type guard struct {
 	// If zero, all connections remain permanently read-only.
 	serial uint32
 
+	// token2 is whether the key with the expected serial number is a Token2 key.
+	// Token2 and YubiKey serial numbers can overlap.
+	token2 bool
+
 	// creds, if non-nil, records PIN, PUK, and management key changes observed
 	// on guarded connections.
 	creds *credentials
@@ -87,17 +92,24 @@ func (g *guard) Connect(reader string, mode piv.ShareMode) (piv.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &guardConn{Conn: c, serial: g.serial, creds: g.creds}, nil
+	return &guardConn{Conn: c, serial: g.serial, wantToken2: g.token2, creds: g.creds}, nil
 }
 
 type guardConn struct {
 	piv.Conn
-	serial uint32
-	creds  *credentials
+	serial     uint32
+	wantToken2 bool
+	creds      *credentials
 
 	applet   applet
+	token2   bool // whether the last SELECT of PIV was answered by a Token2 key
 	verified bool
 	refused  error
+
+	// last is the last command that wasn't GET RESPONSE, and resp is its response
+	// data so far. Token2 keys return all data through GET RESPONSE.
+	last command
+	resp []byte
 }
 
 type applet int
@@ -251,18 +263,51 @@ func (g *guardConn) Transmit(cmd []byte) ([]byte, error) {
 		return nil, err
 	}
 	ok = len(resp) >= 2 && resp[len(resp)-2] == 0x90 && resp[len(resp)-1] == 0x00
+	more := len(resp) >= 2 && resp[len(resp)-2] == 0x61
 	if ok && g.applet == appletPIV && g.creds != nil {
-		g.creds.update(c)
+		g.creds.update(c, g.token2)
 	}
 
-	switch {
-	case c.isSelect():
-		g.applet = appletUnknown
-		if ok {
-			g.applet = selectedApplet(c.data)
+	if c.ins != insGetResponse {
+		g.last, g.resp = c, nil
+		if c.isSelect() {
+			g.applet = appletUnknown
+			if ok || more {
+				g.applet = selectedApplet(c.data)
+			}
 		}
-	case c.isSerial(g.applet) && ok && len(resp) == 6 && g.serial != 0:
-		serial := uint32(resp[0])<<24 | uint32(resp[1])<<16 | uint32(resp[2])<<8 | uint32(resp[3])
+	}
+	if !ok && !more {
+		g.last, g.resp = command{}, nil
+		return resp, nil
+	}
+	g.resp = append(g.resp, resp[:len(resp)-2]...)
+	if more {
+		return resp, nil
+	}
+	c = g.last
+	data := g.resp
+	g.last, g.resp = command{}, nil
+
+	switch {
+	case c.isSelect() && g.applet == appletPIV:
+		// The application label is only present on Token2 keys.
+		g.token2 = bytes.Contains(data, []byte("\x50\x0bToken2 "))
+	case c.isSerial(g.applet) && len(data) == 4 && g.serial != 0:
+		serial := uint32(data[0])<<24 | uint32(data[1])<<16 | uint32(data[2])<<8 | uint32(data[3])
+		if g.token2 {
+			// Token2 keys return the digits as BCD.
+			digits, err := strconv.ParseUint(fmt.Sprintf("%x", serial), 10, 32)
+			if err != nil {
+				digits = 0 // not a valid serial number, so never the expected one
+			}
+			serial = uint32(digits)
+		}
+		if g.token2 != g.wantToken2 {
+			g.verified = false
+			g.refused = fmt.Errorf("hwtest: the card with serial number %d is from another maker than the test key: refusing to use it", serial)
+			return nil, g.refused
+		}
 		if serial != g.serial {
 			g.verified = false
 			g.refused = fmt.Errorf("hwtest: the card has serial number %d, not %d: refusing to use it", serial, g.serial)

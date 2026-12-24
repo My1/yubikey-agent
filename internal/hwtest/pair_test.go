@@ -34,10 +34,13 @@ func fakeKeys(t *testing.T, cards ...*fakeyk.Card) []*Key {
 
 func TestPair(t *testing.T) {
 	eachFirmware(t, func(t *testing.T, fw *fakeyk.Firmware) {
+		if fw.Token2() {
+			setToken2TestKeys(t, testKey)
+		}
 		k := fakeKeys(t, fakeyk.NewTest(t, fw, testKey))[0]
 		// Change the PIN before Pair to verify that Pair resets the key.
 		yk := k.Open(t)
-		if err := yk.SetPIN(piv.DefaultPIN, "abcdefgh"); err != nil {
+		if err := yk.SetPIN(yk.DefaultPIN(), "abcdefg1"); err != nil {
 			t.Fatal(err)
 		}
 		yk.Close()
@@ -52,7 +55,7 @@ func TestPair(t *testing.T) {
 			if serial, err := yk.Serial(); err != nil || serial != k.Serial {
 				t.Errorf("Serial() = %d, %v, want %d", serial, err, k.Serial)
 			}
-			if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+			if err := yk.VerifyPIN(yk.DefaultPIN()); err != nil {
 				t.Errorf("the default PIN: %v", err)
 			}
 		})
@@ -73,7 +76,7 @@ func TestPairUntouched(t *testing.T) {
 		if _, err := yk.Serial(); err != nil {
 			t.Fatal(err)
 		}
-		pub, err := yk.GenerateKey(piv.DefaultManagementKey, piv.SlotAuthentication, piv.Key{
+		pub, err := yk.GenerateKey(yk.DefaultManagementKey(), piv.SlotAuthentication, piv.Key{
 			Algorithm:   piv.AlgorithmEC256,
 			PINPolicy:   piv.PINPolicyNever,
 			TouchPolicy: piv.TouchPolicyAlways,

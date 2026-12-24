@@ -36,7 +36,7 @@ func (creds *credentials) String() string {
 }
 
 // update records any PIN, PUK, or management key from a successful PIV command.
-func (creds *credentials) update(c command) {
+func (creds *credentials) update(c command, token2 bool) {
 	if c.cla != 0x00 {
 		return
 	}
@@ -55,6 +55,10 @@ func (creds *credentials) update(c command) {
 		creds.pin = unpad(c.data[8:])
 	case c.ins == insSetManagementKey && len(c.data) > 3:
 		creds.managementKey = bytes.Clone(c.data[3:])
+	case c.ins == insReset && token2:
+		creds.pin = "865362"
+		creds.puk = "86536286"
+		creds.managementKey = bytes.Repeat([]byte{0x86, 0x53, 0x62}, 8)
 	case c.ins == insReset:
 		creds.pin = "123456"
 		creds.puk = "12345678"

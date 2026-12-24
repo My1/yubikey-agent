@@ -263,11 +263,8 @@ var Firmware437NotSupported = func() *Firmware {
 }()
 
 // Firmwares returns all supported firmware profiles.
-//
-// It omits [FirmwareToken2R34] and [FirmwareToken2R34Bio], as internal/piv and
-// setup don't support Token2 keys yet.
 func Firmwares() []*Firmware {
-	return []*Firmware{Firmware437, Firmware543FIPS, Firmware571, Firmware574FIPS, Firmware600Beta}
+	return []*Firmware{Firmware437, Firmware543FIPS, Firmware571, Firmware574FIPS, Firmware600Beta, FirmwareToken2R34, FirmwareToken2R34Bio}
 }
 
 // FIPS reports whether this is a FIPS firmware profile.

@@ -49,6 +49,17 @@ type object struct {
 	foreign bool
 }
 
+// objectID returns the ID of the piv-data object associated with slot.
+func objectID(yk *piv.YubiKey, slot piv.Slot) uint32 {
+	if yk.Token2() {
+		// Token2 keys have no 5FA1xx objects, so use the same offset in the range
+		// where they do allow arbitrary ones. Other piv-data implementations
+		// won't find these objects.
+		return 0x5fff00 | slot.Key
+	}
+	return 0x5fa100 | slot.Key
+}
+
 func read(yk *piv.YubiKey, slot piv.Slot, key crypto.PublicKey) (*object, error) {
 	switch {
 	case slot.Key == 0x9a, slot.Key == 0x9c, slot.Key == 0x9d, slot.Key == 0x9e:
@@ -61,7 +72,7 @@ func read(yk *piv.YubiKey, slot piv.Slot, key crypto.PublicKey) (*object, error)
 		return nil, fmt.Errorf("pivhybrid: %w", err)
 	}
 	binding := sha256.Sum256(spki)
-	o := &object{id: 0x5fa100 | slot.Key, binding: binding[:]}
+	o := &object{id: objectID(yk, slot), binding: binding[:]}
 	data, err := yk.Object(o.id)
 	if errors.Is(err, piv.ErrNotFound) {
 		return o, nil

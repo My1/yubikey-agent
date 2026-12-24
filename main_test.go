@@ -197,8 +197,8 @@ func testSign(t *testing.T, e *env) {
 		if err := e.sign(key); err != nil {
 			t.Fatalf("signature %d: %v", i, err)
 		}
-		if got := e.prompts(); !slices.Equal(got, []int{3}) {
-			t.Errorf("after signature %d, the PIN prompts were %v, want one with 3 tries left", i, got)
+		if got := e.prompts(); !slices.Equal(got, []int{e.tries()}) {
+			t.Errorf("after signature %d, the PIN prompts were %v, want one with %d tries left", i, got, e.tries())
 		}
 		if got := e.touches(); got != i*e.touchesPerSignature() {
 			t.Errorf("after signature %d, the YubiKey was touched %d times", i, got)
@@ -266,8 +266,8 @@ func testWrongPIN(t *testing.T, e *env) {
 			t.Fatalf("signature after a wrong PIN: %v", err)
 		}
 	}
-	if got := e.prompts(); !slices.Equal(got, []int{3, 2}) {
-		t.Errorf("the PIN prompts had %v tries left, want 3 and then 2", got)
+	if got := e.prompts(); !slices.Equal(got, []int{e.tries(), e.tries() - 1}) {
+		t.Errorf("the PIN prompts had %v tries left, want %d and then one less", got, e.tries())
 	}
 }
 
@@ -281,19 +281,20 @@ func testRetryPIN(t *testing.T, e *env) {
 	if err := e.sign(key); err != nil {
 		t.Fatalf("signature with two wrong PINs and then the right one: %v", err)
 	}
-	if got := e.prompts(); !slices.Equal(got, []int{3, 2, 1}) {
-		t.Errorf("the PIN prompts had %v tries left, want 3, 2 and 1", got)
+	max := e.tries()
+	if got, want := e.prompts(), []int{max, max - 1, max - 2}; !slices.Equal(got, want) {
+		t.Errorf("the PIN prompts had %v tries left, want %v", got, want)
 	}
 	if got := e.touches(); got != e.touchesPerSignature() {
 		t.Errorf("the YubiKey was touched %d times for one signature", got)
 	}
-	// Verify retries reset to 3 after the successful PIN entry.
+	// Verify retries reset to the maximum after the successful PIN entry.
 	e.agent.Close()
 	if err := e.sign(key); err != nil {
 		t.Fatal(err)
 	}
-	if got := e.prompts(); !slices.Equal(got, []int{3, 2, 1, 3}) {
-		t.Errorf("the PIN prompts had %v tries left, want 3 after the right PIN", got)
+	if got, want := e.prompts(), []int{max, max - 1, max - 2, max}; !slices.Equal(got, want) {
+		t.Errorf("the PIN prompts had %v tries left, want %v", got, want)
 	}
 	if got := e.saidWrong(); !slices.Equal(got, []bool{false, true, true, false}) {
 		t.Errorf("the PIN prompts said \"wrong PIN\" %v, want only the two after a wrong PIN", got)
@@ -319,8 +320,9 @@ func testSameWrongPIN(t *testing.T, e *env) {
 	if err := e.sign(key); err != nil {
 		t.Fatalf("signature after the same wrong PIN twice: %v", err)
 	}
-	if got := e.prompts(); !slices.Equal(got, []int{3, 2, 2}) {
-		t.Errorf("the PIN prompts had %v tries left, want 3, 2 and 2", got)
+	max := e.tries()
+	if got, want := e.prompts(), []int{max, max - 1, max - 1}; !slices.Equal(got, want) {
+		t.Errorf("the PIN prompts had %v tries left, want %v", got, want)
 	}
 }
 
@@ -340,8 +342,9 @@ func testSavedWrongPIN(t *testing.T, e *env) {
 	if err := e.sign(key); err != nil {
 		t.Fatalf("signature after three with a saved wrong PIN: %v", err)
 	}
-	if got := e.prompts(); !slices.Equal(got, []int{3, 2, 2, 2, 2}) {
-		t.Errorf("the PIN prompts had %v tries left, want 3 and then 2", got)
+	max := e.tries()
+	if got, want := e.prompts(), []int{max, max - 1, max - 1, max - 1, max - 1}; !slices.Equal(got, want) {
+		t.Errorf("the PIN prompts had %v tries left, want %v", got, want)
 	}
 }
 
@@ -352,12 +355,18 @@ func TestBlockedPIN(t *testing.T) { eachFirmware(t, testBlockedPIN) }
 func testBlockedPIN(t *testing.T, e *env) {
 	keys := e.setup("hunter22")
 	key := keys[0]
-	e.answer("hunter31", "hunter32", "hunter33")
-	if err := e.sign(key); err == nil {
-		t.Error("the agent signed with three wrong PINs")
+	var wrong []string
+	var want []int
+	for left := e.tries(); left > 0; left-- {
+		wrong = append(wrong, fmt.Sprintf("hunter%d", 30+left))
+		want = append(want, left)
 	}
-	if got := e.prompts(); !slices.Equal(got, []int{3, 2, 1}) {
-		t.Errorf("the PIN prompts had %v tries left, want 3, 2 and 1", got)
+	e.answer(wrong...)
+	if err := e.sign(key); err == nil {
+		t.Error("the agent signed with wrong PINs")
+	}
+	if got := e.prompts(); !slices.Equal(got, want) {
+		t.Errorf("the PIN prompts had %v tries left, want %v", got, want)
 	}
 	blocked := func(what string, want int) {
 		t.Helper()
@@ -366,8 +375,8 @@ func testBlockedPIN(t *testing.T, e *env) {
 			t.Errorf("%s the notifications were %q, want %d and the last about the blocked PIN", what, got, want)
 		}
 	}
-	blocked("after the third wrong PIN", 1)
-	if !strings.Contains(e.logged(), "ykman piv access unblock-pin") {
+	blocked("after the last wrong PIN", 1)
+	if want := e.unblock(); !strings.Contains(e.logged(), want) {
 		t.Errorf("the log doesn't say how to unblock the PIN:\n%s", e.logged())
 	}
 
@@ -375,7 +384,7 @@ func testBlockedPIN(t *testing.T, e *env) {
 		t.Error("the agent signed with a blocked PIN")
 	}
 	blocked("for a signature with a blocked PIN", 2)
-	if got := e.prompts(); len(got) != 3 {
+	if got := e.prompts(); len(got) != e.tries() {
 		t.Errorf("the agent asked for a blocked PIN: prompts %v", got)
 	}
 	if got := e.touches(); got != 0 {
@@ -402,8 +411,8 @@ func testCancelPIN(t *testing.T, e *env) {
 	if err := e.sign(key); err != nil {
 		t.Fatalf("signature after a closed prompt: %v", err)
 	}
-	if got := e.prompts(); !slices.Equal(got, []int{3, 3}) {
-		t.Errorf("the PIN prompts had %v tries left, want 3 both times", got)
+	if got := e.prompts(); !slices.Equal(got, []int{e.tries(), e.tries()}) {
+		t.Errorf("the PIN prompts had %v tries left, want %d both times", got, e.tries())
 	}
 }
 
@@ -445,7 +454,7 @@ func TestReplug(t *testing.T) {
 		if err := e.sign(keys[0]); err != nil {
 			t.Fatalf("signature after the YubiKey came back: %v", err)
 		}
-		if got := e.prompts(); !slices.Equal(got, []int{3, 3}) {
+		if got := e.prompts(); !slices.Equal(got, []int{e.tries(), e.tries()}) {
 			t.Errorf("the PIN prompts were %v, want one before and one after", got)
 		}
 	})
@@ -686,9 +695,9 @@ func testAlwaysPINTries(t *testing.T, e *env) {
 		}
 	}
 	// The second prompt occurs while the PIN is still verified from the first.
-	want := []int{3, 3}
+	want := []int{e.tries(), e.tries()}
 	if !e.metadata() {
-		want = []int{3, -1}
+		want = []int{e.tries(), -1}
 	}
 	if got := e.prompts(); !slices.Equal(got, want) {
 		t.Errorf("the PIN prompts had %v tries left, want %v (-1 is no count)", got, want)
@@ -970,7 +979,7 @@ func testOtherApplication(t *testing.T, e *env) {
 	if err := e.sign(key); err != nil {
 		t.Fatalf("signature after another application was selected: %v", err)
 	}
-	if got := e.prompts(); !slices.Equal(got, []int{3, 3}) {
+	if got := e.prompts(); !slices.Equal(got, []int{e.tries(), e.tries()}) {
 		t.Errorf("the PIN prompts were %v, want one before and one after", got)
 	}
 }
@@ -990,7 +999,7 @@ func testCardReset(t *testing.T, e *env) {
 	if err := e.sign(key); err != nil {
 		t.Fatalf("signature after another program reset the card: %v", err)
 	}
-	if got := e.prompts(); !slices.Equal(got, []int{3, 3}) {
+	if got := e.prompts(); !slices.Equal(got, []int{e.tries(), e.tries()}) {
 		t.Errorf("the PIN prompts were %v, want one before and one after", got)
 	}
 }

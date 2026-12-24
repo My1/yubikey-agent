@@ -59,6 +59,10 @@ var ErrInvalidCertificate = errors.New("the slot holds an object that is not a r
 // or a timed-out touch prompt.
 var ErrSecurityStatus = errors.New("security status not satisfied")
 
+// ErrNotTouched is returned for APDU status 6600, with which Token2 keys report
+// a timed-out touch prompt. YubiKeys use [ErrSecurityStatus] for that.
+var ErrNotTouched = errors.New("the key was not touched")
+
 // ErrConditionsNotSatisfied is returned for APDU status 6985 (conditions of
 // use not satisfied), such as PIN/PUK policy rejection or operations blocked
 // until a FIPS YubiKey leaves factory defaults.
@@ -129,6 +133,8 @@ func (a *apduErr) Unwrap() error {
 		return ErrSecurityStatus
 	case st == 0x6985:
 		return ErrConditionsNotSatisfied
+	case st == 0x6600:
+		return ErrNotTouched
 	case st == 0x6300:
 		return AuthErr{0}
 	case st == 0x6983:

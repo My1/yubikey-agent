@@ -41,6 +41,7 @@ func TestHardwareClient(t *testing.T) {
 						version:   k.Version,
 						serial:    k.Serial,
 						fips:      k.FIPS,
+						token2:    k.Token2,
 						macosPCSC: macosPCSC,
 						wait:      c.Sleep,
 					})

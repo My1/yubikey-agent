@@ -205,6 +205,11 @@ const (
 const (
 	tagPINPolicy   = 0xaa
 	tagTouchPolicy = 0xab
+
+	// tagTouchPolicyToken2 is what Token2 keys use instead of tagTouchPolicy.
+	//
+	// https://github.com/token2/fido2-manage/issues/68
+	tagTouchPolicyToken2 = 0xb0
 )
 
 var pinPolicyMap = map[PINPolicy]byte{
@@ -373,6 +378,10 @@ func (yk *YubiKey) KeyInfo(slot Slot) (KeyInfo, error) {
 	if err != nil {
 		return KeyInfo{}, fmt.Errorf("command failed: %w", err)
 	}
+	if _, err := findTLVTag(resp, 0x01); err == errTagNotFound {
+		// Token2 keys also return metadata for empty slots, with no algorithm.
+		return KeyInfo{}, fmt.Errorf("the slot is empty: %w", ErrNotFound)
+	}
 	var ki KeyInfo
 	if err := ki.unmarshal(resp); err != nil {
 		return KeyInfo{}, err
@@ -388,13 +397,18 @@ func (yk *YubiKey) KeyInfo(slot Slot) (KeyInfo, error) {
 // result cannot distinguish an empty slot from an imported key, so certain is
 // returned as false.
 func (yk *YubiKey) HasKey(slot Slot) (hasKey, certain bool, err error) {
-	_, err = yk.tx.Transmit(apdu{
+	resp, err := yk.tx.Transmit(apdu{
 		instruction: insGetMetadata,
 		param2:      byte(slot.Key),
 	})
 	switch {
 	case err == nil:
-		return true, true, nil
+		// Token2 keys also return metadata for empty slots, with no algorithm.
+		_, err := findTLVTag(resp, 0x01)
+		if err != nil && err != errTagNotFound {
+			return false, false, fmt.Errorf("invalid metadata: %w", err)
+		}
+		return err == nil, true, nil
 	case errors.Is(err, ErrNotFound):
 		return false, true, nil
 	case !noMetadata(err):
@@ -613,16 +627,17 @@ type Key struct {
 }
 
 // GenerateKey generates an asymmetric key on the card, returning the key's
-// public key. If the card rejects the algorithm or policies (status 6A80), the
-// returned error wraps [errors.ErrUnsupported].
+// public key. If the card rejects the algorithm or policies (status 6A80, or
+// 6A81 for the policies on Token2 keys), the returned error wraps
+// [errors.ErrUnsupported].
 func (yk *YubiKey) GenerateKey(key []byte, slot Slot, opts Key) (crypto.PublicKey, error) {
 	if err := ykAuthenticate(yk.tx, key, yk.rand); err != nil {
 		return nil, fmt.Errorf("authenticating with management key: %w", err)
 	}
-	return ykGenerateKey(yk.tx, slot, opts)
+	return ykGenerateKey(yk.tx, slot, opts, yk.token2)
 }
 
-func ykGenerateKey(tx *scTx, slot Slot, o Key) (crypto.PublicKey, error) {
+func ykGenerateKey(tx *scTx, slot Slot, o Key, token2 bool) (crypto.PublicKey, error) {
 	alg, ok := algorithmsMap[o.Algorithm]
 	if !ok {
 		return nil, fmt.Errorf("unsupported algorithm: %w", errors.ErrUnsupported)
@@ -635,6 +650,10 @@ func ykGenerateKey(tx *scTx, slot Slot, o Key) (crypto.PublicKey, error) {
 	if !ok {
 		return nil, fmt.Errorf("unsupported pin policy")
 	}
+	touchTag := byte(tagTouchPolicy)
+	if token2 {
+		touchTag = tagTouchPolicyToken2
+	}
 	// https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-73-4.pdf#page=95
 	cmd := apdu{
 		instruction: insGenerateAsymmetric,
@@ -644,11 +663,11 @@ func ykGenerateKey(tx *scTx, slot Slot, o Key) (crypto.PublicKey, error) {
 			0x09, // length of remaining data
 			algTag, 0x01, alg,
 			tagPINPolicy, 0x01, pp,
-			tagTouchPolicy, 0x01, tp,
+			touchTag, 0x01, tp,
 		},
 	}
 	resp, err := tx.Transmit(cmd)
-	if isStatus(err, 0x6a, 0x80) {
+	if isStatus(err, 0x6a, 0x80) || token2 && isStatus(err, 0x6a, 0x81) {
 		return nil, fmt.Errorf("the card refused the algorithm or the policies: %w (%v)", errors.ErrUnsupported, err)
 	}
 	if err != nil {

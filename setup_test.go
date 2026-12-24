@@ -110,7 +110,7 @@ func testSetupOlderVersion(t *testing.T, e *env) {
 	if err != nil {
 		t.Fatalf("setup failed: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "Wrong PIN") || !strings.Contains(out, "2 tries left") {
+	if !strings.Contains(out, "Wrong PIN") || !strings.Contains(out, fmt.Sprintf("%d tries left", e.tries()-1)) {
 		t.Errorf("setup doesn't say that the PIN was wrong, with the tries left:\n%s", out)
 	}
 	// Setup should recognize a YubiKey it previously configured, neither
@@ -118,8 +118,8 @@ func testSetupOlderVersion(t *testing.T, e *env) {
 	if strings.Contains(out, pukNotice) {
 		t.Errorf("setup says that it couldn't set the PUK of a YubiKey that an older version set up:\n%s", out)
 	}
-	if got := e.pukTries("hunter22"); got != 3 {
-		t.Errorf("after setup, the PUK has %d tries left, want 3", got)
+	if got := e.pukTries("hunter22"); got != e.tries() {
+		t.Errorf("after setup, the PUK has %d tries left, want %d", got, e.tries())
 	}
 	printed := publicKeys(out)
 	if got, want := keyTypes(printed), append(e.defaultTypes(), key.Type()); !slices.Equal(got, want) {
@@ -185,7 +185,7 @@ func testSetupOutput(t *testing.T, e *env) {
 	if keys := publicKeys(out.String()); len(keys) != 0 {
 		t.Errorf("setup wrote %d keys to the other output:\n%s", len(keys), out.String())
 	}
-	if want := "PIN (3 tries left): "; !strings.Contains(out.String(), want) {
+	if want := fmt.Sprintf("PIN (%d tries left): ", e.tries()); !strings.Contains(out.String(), want) {
 		t.Errorf("setup didn't write the prompt %q to the other output:\n%s", want, out.String())
 	}
 }
@@ -203,7 +203,7 @@ func testSetupPINTries(t *testing.T, e *env) {
 	if err != nil {
 		t.Fatalf("setup failed: %v\n%s", err, out)
 	}
-	if want := "PIN (3 tries left): "; !strings.Contains(out, want) {
+	if want := fmt.Sprintf("PIN (%d tries left): ", e.tries()); !strings.Contains(out, want) {
 		t.Errorf("setup doesn't ask with %q:\n%s", want, out)
 	}
 }
@@ -261,7 +261,7 @@ func testSetupUnknownManagementKey(t *testing.T, e *env, size int) {
 		}
 		key := make([]byte, size)
 		rand.Read(key)
-		if err := yk.SetManagementKey(piv.DefaultManagementKey, key); err != nil {
+		if err := yk.SetManagementKey(yk.DefaultManagementKey(), key); err != nil {
 			t.Fatal(err)
 		}
 		yk.Close()
@@ -269,7 +269,7 @@ func testSetupUnknownManagementKey(t *testing.T, e *env, size int) {
 		// Setup rotates DefaultPIN (and DefaultPUK on firmware >= 5.3.0) before
 		// reading PIN-protected metadata, since firmware 5.7 FIPS refuses to
 		// read it earlier.
-		out, err := e.typeSetup(piv.DefaultPIN, "hunter22", "hunter22")
+		out, err := e.typeSetup(yk.DefaultPIN(), "hunter22", "hunter22")
 		const message = "Setup can't work with this YubiKey: the management key\n" +
 			"is not the default and it is not PIN protected."
 		if err == nil || !strings.Contains(err.Error(), message) {
@@ -319,8 +319,8 @@ func testSetupWrongStoredKey(t *testing.T, e *env) {
 	}
 	// Failing on an unusable management key must not consume a PUK retry on
 	// firmware < 5.3.0 (otherwise repeated runs would block the PUK).
-	if got := e.pukTries("hunter22"); got != 3 {
-		t.Errorf("after setup, the PUK has %d tries left, want 3", got)
+	if got := e.pukTries("hunter22"); got != e.tries() {
+		t.Errorf("after setup, the PUK has %d tries left, want %d", got, e.tries())
 	}
 }
 
@@ -411,7 +411,7 @@ func TestSetupChangedPIN(t *testing.T) { eachFirmware(t, testSetupChangedPIN) }
 
 func testSetupChangedPIN(t *testing.T, e *env) {
 	yk := e.open()
-	if err := yk.SetPIN(piv.DefaultPIN, "hunter22"); err != nil {
+	if err := yk.SetPIN(yk.DefaultPIN(), "hunter22"); err != nil {
 		t.Fatal(err)
 	}
 	yk.Close()
@@ -424,12 +424,12 @@ func testSetupChangedPIN(t *testing.T, e *env) {
 		if err := yk.Begin(); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := yk.PINRetries(); err != nil || got != 3 {
-			t.Errorf("after a setup without the PIN, PINRetries() = %d, %v, want 3", got, err)
+		if got, err := yk.PINRetries(); err != nil || got != e.tries() {
+			t.Errorf("after a setup without the PIN, PINRetries() = %d, %v, want %d", got, err, e.tries())
 		}
 		yk.End()
 	}
-	e.unchanged("hunter22", piv.DefaultPUK)
+	e.unchanged("hunter22", yk.DefaultPUK())
 
 	keys := e.completeSetup("hunter22")
 	if got, want := keyTypes(keys), e.defaultTypes(); !slices.Equal(got, want) {
@@ -445,7 +445,7 @@ func TestSetupChangedPUK(t *testing.T) { eachFirmware(t, testSetupChangedPUK) }
 
 func testSetupChangedPUK(t *testing.T, e *env) {
 	yk := e.open()
-	if err := yk.SetPUK(piv.DefaultPUK, "hunter22"); err != nil {
+	if err := yk.SetPUK(yk.DefaultPUK(), "hunter22"); err != nil {
 		t.Fatal(err)
 	}
 	yk.Close()
@@ -469,10 +469,10 @@ func TestSetupChangedPINAndPUK(t *testing.T) { eachFirmware(t, testSetupChangedP
 
 func testSetupChangedPINAndPUK(t *testing.T, e *env) {
 	yk := e.open()
-	if err := yk.SetPIN(piv.DefaultPIN, "hunter22"); err != nil {
+	if err := yk.SetPIN(yk.DefaultPIN(), "hunter22"); err != nil {
 		t.Fatal(err)
 	}
-	if err := yk.SetPUK(piv.DefaultPUK, "hunter33"); err != nil {
+	if err := yk.SetPUK(yk.DefaultPUK(), "hunter33"); err != nil {
 		t.Fatal(err)
 	}
 	yk.Close()
@@ -499,7 +499,7 @@ func testSetupDefaultPIN(t *testing.T, e *env) {
 	yk := e.open()
 	mk := make([]byte, 24)
 	rand.Read(mk)
-	if err := yk.SetManagementKey(piv.DefaultManagementKey, mk); err != nil {
+	if err := yk.SetManagementKey(yk.DefaultManagementKey(), mk); err != nil {
 		t.Fatal(err)
 	}
 	if err := yk.SetMetadata(mk, &piv.Metadata{ManagementKey: &mk}); err != nil {
@@ -511,14 +511,14 @@ func testSetupDefaultPIN(t *testing.T, e *env) {
 	yk.Close()
 
 	// Cancelling before choosing a new PIN leaves the card unchanged.
-	if out, err := e.typeSetup(piv.DefaultPIN); err == nil {
+	if out, err := e.typeSetup(yk.DefaultPIN()); err == nil {
 		t.Fatalf("setup worked with the default PIN:\n%s", out)
 	}
 	if certs := e.certificates(); len(certs) != 0 {
 		t.Errorf("setup made %d keys with the default PIN", len(certs))
 	}
 
-	out, err := e.typeSetup(piv.DefaultPIN, "hunter22", "hunter22")
+	out, err := e.typeSetup(yk.DefaultPIN(), "hunter22", "hunter22")
 	if err != nil {
 		t.Fatalf("setup failed: %v\n%s", err, out)
 	}
@@ -542,7 +542,7 @@ func testSetupDefaultPUK(t *testing.T, e *env) {
 	yk := e.open()
 	mk := make([]byte, 24)
 	rand.Read(mk)
-	if err := yk.SetManagementKey(piv.DefaultManagementKey, mk); err != nil {
+	if err := yk.SetManagementKey(yk.DefaultManagementKey(), mk); err != nil {
 		t.Fatal(err)
 	}
 	if err := yk.SetMetadata(mk, &piv.Metadata{ManagementKey: &mk}); err != nil {
@@ -551,7 +551,7 @@ func testSetupDefaultPUK(t *testing.T, e *env) {
 	if err := yk.SetManagementKeyStored(mk); err != nil {
 		t.Fatal(err)
 	}
-	if err := yk.SetPIN(piv.DefaultPIN, "hunter22"); err != nil {
+	if err := yk.SetPIN(yk.DefaultPIN(), "hunter22"); err != nil {
 		t.Fatal(err)
 	}
 	yk.Close()
@@ -580,10 +580,10 @@ func testSetupDefaultCredentialsAgain(t *testing.T, e *env) {
 	if err := yk.Begin(); err != nil {
 		t.Fatal(err)
 	}
-	if err := yk.SetPIN("hunter22", piv.DefaultPIN); err != nil {
+	if err := yk.SetPIN("hunter22", yk.DefaultPIN()); err != nil {
 		t.Fatal(err)
 	}
-	if err := yk.SetPUK("hunter22", piv.DefaultPUK); err != nil {
+	if err := yk.SetPUK("hunter22", yk.DefaultPUK()); err != nil {
 		t.Fatal(err)
 	}
 	yk.End()
@@ -591,7 +591,7 @@ func testSetupDefaultCredentialsAgain(t *testing.T, e *env) {
 	// Request a weak key so setup has a missing key to provision instead of
 	// stopping at setupDone.
 	e.weakKey = true
-	out, err := e.typeSetup(piv.DefaultPIN, "hunter33", "hunter33")
+	out, err := e.typeSetup(yk.DefaultPIN(), "hunter33", "hunter33")
 	if err != nil {
 		t.Fatalf("setup failed: %v\n%s", err, out)
 	}
@@ -612,7 +612,7 @@ func testSetupOtherStoredData(t *testing.T, e *env) {
 	const protected = 0x5fc109
 	entry := []byte{0x8a, 0x01, 0x42}
 	yk := e.open()
-	if err := yk.SetObject(piv.DefaultManagementKey, protected, append([]byte{0x88, 0x03}, entry...)); err != nil {
+	if err := yk.SetObject(yk.DefaultManagementKey(), protected, append([]byte{0x88, 0x03}, entry...)); err != nil {
 		t.Fatal(err)
 	}
 	yk.Close()
@@ -644,7 +644,7 @@ func TestSetupLastTry(t *testing.T) { eachFirmware(t, testSetupLastTry) }
 
 func testSetupLastTry(t *testing.T, e *env) {
 	yk := e.open()
-	if err := yk.SetPIN(piv.DefaultPIN, "hunter22"); err != nil {
+	if err := yk.SetPIN(yk.DefaultPIN(), "hunter22"); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
@@ -703,13 +703,13 @@ func (e *env) completeSetup(pin string) []ssh.PublicKey {
 func (e *env) credentials(pin, puk string) {
 	e.t.Helper()
 	mk := e.managementKey(pin)
-	if bytes.Equal(mk, piv.DefaultManagementKey) {
-		e.t.Error("the management key is the default one")
-	}
 	if !e.marked() {
 		e.t.Error("setup didn't mark the management key as stored")
 	}
 	yk := e.otherProgram()
+	if bytes.Equal(mk, yk.DefaultManagementKey()) {
+		e.t.Error("the management key is the default one")
+	}
 	if err := yk.Begin(); err != nil {
 		e.t.Fatal(err)
 	}
@@ -740,19 +740,38 @@ func (e *env) unchanged(pin, puk string) {
 		e.t.Fatal(err)
 	}
 	defer yk.End()
-	if err := yk.AuthenticateManagementKey(piv.DefaultManagementKey); err != nil {
+	if err := yk.AuthenticateManagementKey(yk.DefaultManagementKey()); err != nil {
 		e.t.Errorf("the default management key after setup: %v", err)
 	}
 	if err := yk.VerifyPIN(pin); err != nil {
 		e.t.Errorf("the PIN after setup: %v", err)
 	}
-	if puk == piv.DefaultPUK && e.metadata() {
+	if puk == yk.DefaultPUK() && e.metadata() {
 		if isDef, err := yk.PUKDefault(); err != nil || !isDef {
 			e.t.Errorf("after setup PUKDefault() = %v, %v, want true", isDef, err)
 		}
 	} else if err := yk.SetPUK(puk, puk); err != nil {
 		e.t.Errorf("the PUK after setup: %v", err)
 	}
+}
+
+// TestSetupToken2PIN verifies that setup asks for a PIN that Token2 keys also
+// accept as the PUK, and explains it when they refuse one for being too simple.
+func TestSetupToken2PIN(t *testing.T) {
+	e := newEnv(t, fakeyk.FirmwareToken2R34)
+	for _, tt := range []struct{ pin, want string }{
+		{"hunter2", "8 characters"},    // a valid PIN, but not a valid PUK
+		{"hunterhu", "did not accept"}, // only letters
+		{"12345678", "did not accept"}, // a sequence
+		{"12344321", "did not accept"}, // a palindrome
+	} {
+		out, err := e.typeSetup(tt.pin, tt.pin)
+		if err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("setup with %q: %v, want an error with %q\n%s", tt.pin, err, tt.want, out)
+		}
+		e.unchanged(e.defaultCredentials())
+	}
+	e.signEach(e.setup("hunter22"))
 }
 
 func TestSetupRejectedPIN(t *testing.T) {
@@ -762,7 +781,7 @@ func TestSetupRejectedPIN(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "did not accept the new PIN") {
 			t.Errorf("setup with %q: %v, want it to say that the YubiKey did not accept the PIN\n%s", pin, err, out)
 		}
-		e.unchanged(piv.DefaultPIN, piv.DefaultPUK)
+		e.unchanged(e.defaultCredentials())
 	}
 
 	keys := e.setup("hunter22")
@@ -775,7 +794,7 @@ func TestSetupFull(t *testing.T) {
 		// Fill storage with unrelated objects (fakeyk accepts arbitrary object IDs).
 		id := uint32(0x5fff10)
 		for size := 2800; size > 0; {
-			if err := yk.SetObject(piv.DefaultManagementKey, id, make([]byte, size)); err != nil {
+			if err := yk.SetObject(yk.DefaultManagementKey(), id, make([]byte, size)); err != nil {
 				size /= 2
 				continue
 			}
@@ -810,21 +829,21 @@ func TestSetupNearlyFull(t *testing.T) {
 				id := uint32(0x5fff10)
 				var reserved []uint32
 				for left := free; left > 0; left -= min(left, 2800) {
-					if err := yk.SetObject(piv.DefaultManagementKey, id, make([]byte, min(left, 2800))); err != nil {
+					if err := yk.SetObject(yk.DefaultManagementKey(), id, make([]byte, min(left, 2800))); err != nil {
 						t.Fatal(err)
 					}
 					reserved = append(reserved, id)
 					id++
 				}
 				for size := 2800; size > 0; {
-					if err := yk.SetObject(piv.DefaultManagementKey, id, make([]byte, size)); err != nil {
+					if err := yk.SetObject(yk.DefaultManagementKey(), id, make([]byte, size)); err != nil {
 						size /= 2
 						continue
 					}
 					id++
 				}
 				for _, id := range reserved {
-					if err := yk.DeleteObject(piv.DefaultManagementKey, id); err != nil {
+					if err := yk.DeleteObject(yk.DefaultManagementKey(), id); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -839,11 +858,11 @@ func TestSetupNearlyFull(t *testing.T) {
 					return
 				}
 				yk = e.open()
-				pin := piv.DefaultPIN
+				pin := yk.DefaultPIN()
 				if yk.VerifyPIN(pin) != nil {
 					pin = "hunter22"
 				}
-				err = yk.AuthenticateManagementKey(piv.DefaultManagementKey)
+				err = yk.AuthenticateManagementKey(yk.DefaultManagementKey())
 				if err != nil {
 					var m *piv.Metadata
 					if m, err = yk.Metadata(pin); err == nil && m.ManagementKey != nil {
@@ -869,8 +888,11 @@ func TestSetupObjects(t *testing.T) { eachFirmware(t, testSetupObjects) }
 func testSetupObjects(t *testing.T, e *env) {
 	// ykman updates CHUID whenever it modifies a certificate.
 	const chuid = 0x5fc102
+	if e.chuidOnce() {
+		t.Skip("the CHUID of this key can be changed only once")
+	}
 	yk := e.open()
-	if err := yk.SetObject(piv.DefaultManagementKey, chuid, []byte("a CHUID")); err != nil {
+	if err := yk.SetObject(yk.DefaultManagementKey(), chuid, []byte("a CHUID")); err != nil {
 		t.Fatal(err)
 	}
 	yk.Close()
@@ -903,7 +925,7 @@ func TestSetupMediumObject(t *testing.T) { eachFirmware(t, testSetupMediumObject
 func testSetupMediumObject(t *testing.T, e *env) {
 	const msroots = 0x5fff11
 	yk := e.open()
-	if err := yk.SetObject(piv.DefaultManagementKey, msroots, make([]byte, 2500)); err != nil {
+	if err := yk.SetObject(yk.DefaultManagementKey(), msroots, make([]byte, 2500)); err != nil {
 		t.Fatal(err)
 	}
 	yk.Close()
@@ -1037,10 +1059,15 @@ func TestSetupLargeUnknownObject(t *testing.T) {
 
 func testSetupLargeOtherObject(t *testing.T, e *env, id uint32) {
 	const chuid = 0x5fc102
+	if e.token2 && id != 0x5fff11 {
+		t.Skipf("Token2 keys have no object %06x", id)
+	}
 	yk := e.open()
 	key := e.otherToolAccess(yk, "hunter22", false)
-	if err := yk.SetObject(key, chuid, []byte("a CHUID")); err != nil {
-		t.Fatal(err)
+	if !e.chuidOnce() {
+		if err := yk.SetObject(key, chuid, []byte("a CHUID")); err != nil {
+			t.Fatal(err)
+		}
 	}
 	large := make([]byte, 3000)
 	rand.Read(large)
@@ -1077,7 +1104,7 @@ func testSetupLargeOtherObject(t *testing.T, e *env, id uint32) {
 	if got, err := yk.Object(id); err != nil || !bytes.Equal(got, large) {
 		t.Errorf("after setup the large object has %d bytes, %v", len(got), err)
 	}
-	if got, err := yk.Object(chuid); err != nil || string(got) != "a CHUID" {
+	if got, err := yk.Object(chuid); !e.chuidOnce() && (err != nil || string(got) != "a CHUID") {
 		t.Errorf("after setup the CHUID is %q, %v", got, err)
 	}
 	yk.End()
@@ -1141,11 +1168,11 @@ func TestSetupUnplugged(t *testing.T) {
 				e.card.Plug()
 
 				yk := e.open()
-				pin := piv.DefaultPIN
+				pin := yk.DefaultPIN()
 				if yk.VerifyPIN(pin) != nil {
 					pin = "hunter22"
 				}
-				err = yk.AuthenticateManagementKey(piv.DefaultManagementKey)
+				err = yk.AuthenticateManagementKey(yk.DefaultManagementKey())
 				missing := false
 				if err != nil {
 					var m *piv.Metadata
@@ -1185,14 +1212,14 @@ func TestSetupUnplugged(t *testing.T) {
 					continue
 				}
 				yk = e.open()
-				if yk.VerifyPIN(piv.DefaultPIN) == nil {
+				if yk.VerifyPIN(yk.DefaultPIN()) == nil {
 					t.Errorf("unplugged at command %d: the second setup finished with the default PIN", n)
 				}
 				if e.metadata() {
 					if isDef, err := yk.PUKDefault(); err != nil || isDef {
 						t.Errorf("unplugged at command %d: after the second setup PUKDefault() = %v, %v, want false", n, isDef, err)
 					}
-				} else if yk.SetPUK(piv.DefaultPUK, piv.DefaultPUK) == nil {
+				} else if yk.SetPUK(yk.DefaultPUK(), yk.DefaultPUK()) == nil {
 					t.Errorf("unplugged at command %d: the second setup finished with the default PUK", n)
 				}
 				yk.Close()
@@ -1284,7 +1311,7 @@ func TestSetupOtherKey(t *testing.T) { eachFirmware(t, testSetupOtherKey) }
 
 func testSetupOtherKey(t *testing.T, e *env) {
 	yk := e.open()
-	mk := piv.DefaultManagementKey
+	mk := yk.DefaultManagementKey()
 	if e.fips57() {
 		mk = e.otherToolAccess(yk, "hunter22", true)
 	}
@@ -1371,7 +1398,7 @@ func testSetupUnknownKey(t *testing.T, e *env) {
 		t.Fatal(err)
 	}
 	// Verify slot 82's GET METADATA response still contains the X25519 public key.
-	resp, err = c.Transmit([]byte{0x00, 0xf7, 0x00, 0x82})
+	resp, err = transmit(c, []byte{0x00, 0xf7, 0x00, 0x82})
 	if err != nil || !bytes.Contains(resp, pub) {
 		t.Errorf("the metadata of slot 82 is %x, %v, want the X25519 key %x", resp, err, pub)
 	}
@@ -1458,8 +1485,8 @@ func testSetupWeakKey(t *testing.T, e *env) {
 	if strings.Contains(out, pukNotice) {
 		t.Errorf("setup says that it couldn't set the PUK that it set before:\n%s", out)
 	}
-	if got := e.pukTries("hunter22"); got != 3 {
-		t.Errorf("after setup, the PUK has %d tries left, want 3", got)
+	if got := e.pukTries("hunter22"); got != e.tries() {
+		t.Errorf("after setup, the PUK has %d tries left, want %d", got, e.tries())
 	}
 	printed := publicKeys(out)
 	if got, want := keyTypes(printed), append(e.defaultTypes(), e.weakType()); !slices.Equal(got, want) {
@@ -1579,7 +1606,7 @@ func testSetupNoRoom(t *testing.T, e *env) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := yk.SetCertificate(piv.DefaultManagementKey, e.retired(key), cert); err != nil {
+		if err := yk.SetCertificate(yk.DefaultManagementKey(), e.retired(key), cert); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1596,7 +1623,7 @@ func testSetupNoRoom(t *testing.T, e *env) {
 	}
 	yk = e.open()
 	defer yk.Close()
-	if err := yk.AuthenticateManagementKey(piv.DefaultManagementKey); err != nil {
+	if err := yk.AuthenticateManagementKey(yk.DefaultManagementKey()); err != nil {
 		t.Errorf("after the refused setup, the default management key: %v", err)
 	}
 }
@@ -1615,7 +1642,7 @@ func testSetupManagementKey(t *testing.T, e *env) {
 	if err != nil || m.ManagementKey == nil {
 		t.Fatalf("Metadata() = %+v, %v, want the management key", m, err)
 	}
-	if bytes.Equal(*m.ManagementKey, piv.DefaultManagementKey) {
+	if bytes.Equal(*m.ManagementKey, yk.DefaultManagementKey()) {
 		t.Error("the management key is the default one")
 	}
 	if _, err := yk.GenerateKey(*m.ManagementKey, piv.SlotSignature, piv.Key{
@@ -1646,7 +1673,7 @@ func testSetupManagementKey(t *testing.T, e *env) {
 	if !e.tdes() {
 		alg, name = 0x0a, "AES-192"
 	}
-	resp, err := c.Transmit([]byte{0x00, 0xf7, 0x00, 0x9b})
+	resp, err := transmit(c, []byte{0x00, 0xf7, 0x00, 0x9b})
 	if err != nil || len(resp) < 3 || resp[0] != 0x01 || resp[2] != alg {
 		t.Errorf("the metadata of the management key is %x, %v, want %s", resp, err, name)
 	}

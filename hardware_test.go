@@ -114,7 +114,7 @@ func (b serialBackend) Connect(reader string, mode piv.ShareMode) (piv.Conn, err
 		{0x00, 0xa4, 0x04, 0x00, 0x08, 0xa0, 0x00, 0x00, 0x05, 0x27, 0x20, 0x01, 0x01},
 		{0x00, 0x01, 0x10, 0x00},
 	} {
-		resp, err := c.Transmit(cmd)
+		resp, err := transmit(c, cmd)
 		if err != nil {
 			c.Close(piv.LeaveCard)
 			return nil, err
@@ -148,7 +148,7 @@ func TestHardwareKeys(t *testing.T) {
 // e.card is left nil on both runs so tests behave identically on hardware and
 // on the paired fake.
 func hardwareEnv(t *testing.T, k *hwtest.Key, c hwtest.Card) *env {
-	e := &env{t: t, version: k.Version, fips: k.FIPS, serial: k.Serial, hw: c}
+	e := &env{t: t, version: k.Version, fips: k.FIPS, token2: k.Token2, serial: k.Serial, hw: c}
 	log.SetOutput(io.MultiWriter(t.Output(), logWriter{e}))
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	e.agent = &Agent{

@@ -27,6 +27,7 @@ import (
 	"io"
 	"math/big"
 	"slices"
+	"strconv"
 )
 
 var (
@@ -128,6 +129,65 @@ type YubiKey struct {
 	// YubiKey's version or PIV version? A NEO reports v1.0.4. Figure this out
 	// before exposing an API.
 	version *version
+
+	// token2 is whether this is a Token2 key instead of a YubiKey.
+	token2 bool
+}
+
+// Token2 reports whether this is not a YubiKey but a Token2 key. Its PIV applet
+// has most of Yubico's extensions, with a few differences:
+//
+//   - The factory credentials are different, see [YubiKey.DefaultPIN],
+//     [YubiKey.DefaultPUK], and [YubiKey.DefaultManagementKey].
+//   - There are 6 PIN and PUK tries, simple PINs are refused, and the PUK needs
+//     to be 8 characters long.
+//   - Only some data object IDs exist, and those of the form 5FA1xx don't.
+//   - The version is that of the PIV applet, and is not comparable with the
+//     firmware version of YubiKeys.
+func (yk *YubiKey) Token2() bool { return yk.token2 }
+
+// DefaultPIN returns the factory PIN of this key.
+func (yk *YubiKey) DefaultPIN() string {
+	if yk.token2 {
+		return token2DefaultPIN
+	}
+	return DefaultPIN
+}
+
+// DefaultPUK returns the factory PUK of this key.
+func (yk *YubiKey) DefaultPUK() string {
+	if yk.token2 {
+		return token2DefaultPUK
+	}
+	return DefaultPUK
+}
+
+// DefaultManagementKey returns the factory management key of this key.
+func (yk *YubiKey) DefaultManagementKey() []byte {
+	if yk.token2 {
+		return bytes.Clone(token2DefaultManagementKey)
+	}
+	return bytes.Clone(DefaultManagementKey)
+}
+
+// Factory credentials of Token2 keys.
+const (
+	token2DefaultPIN = "865362"
+	token2DefaultPUK = "86536286"
+)
+
+var token2DefaultManagementKey = bytes.Repeat([]byte{0x86, 0x53, 0x62}, 8)
+
+// isToken2 reports whether resp, the response to SELECT of the PIV applet, is
+// from a Token2 key. Its application label (tag 50) is like "Token2 R3.4", while
+// YubiKeys have none.
+func isToken2(resp []byte) bool {
+	template, err := findTLVTag(resp, 0x61)
+	if err != nil {
+		return false
+	}
+	label, err := findTLVTag(template, 0x50)
+	return err == nil && bytes.HasPrefix(label, []byte("Token2 "))
 }
 
 // Close disconnects from the smart card with [LeaveCard], preserving card
@@ -250,12 +310,13 @@ func (c *Client) open(card string, mode ShareMode) (*YubiKey, error) {
 		return nil, fmt.Errorf("beginning smart card transaction: %w", err)
 	}
 	tx := &scTx{conn}
-	if err := ykSelectApplication(tx, aidPIV[:]); err != nil {
+	application, err := ykSelect(tx, aidPIV[:])
+	if err != nil {
 		conn.Close(LeaveCard)
 		return nil, fmt.Errorf("selecting piv applet: %w", err)
 	}
 
-	yk := &YubiKey{conn: conn, tx: tx, held: true}
+	yk := &YubiKey{conn: conn, tx: tx, held: true, token2: isToken2(application)}
 	v, err := ykVersion(yk.tx)
 	if err != nil {
 		yk.Close()
@@ -337,8 +398,19 @@ func (yk *YubiKey) Ping() error {
 //
 // On YubiKeys older than 5.0.0, this temporarily switches to the OTP applet,
 // which clears any active PIN verification and management key authentication.
+//
+// For Token2 keys, it's the last eight digits of the one printed on the key.
 func (yk *YubiKey) Serial() (uint32, error) {
-	return ykSerial(yk.tx)
+	serial, err := ykSerial(yk.tx)
+	if err != nil || !yk.token2 {
+		return serial, err
+	}
+	// Token2 keys return the digits as BCD.
+	digits, err := strconv.ParseUint(fmt.Sprintf("%x", serial), 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("unexpected serial number %x", serial)
+	}
+	return uint32(digits), nil
 }
 
 func encodePIN(pin string) ([]byte, error) {
@@ -366,7 +438,7 @@ func encodePIN(pin string) ([]byte, error) {
 // does not need to be called before those methods.
 //
 // After a specific number of authentication attemps with an invalid PIN,
-// usually 3, the PIN will become block and refuse further attempts. At that
+// usually 3 (6 on Token2 keys), the PIN will become block and refuse further attempts. At that
 // point the PUK must be used to unblock the PIN.
 //
 // Use DefaultPIN if the PIN hasn't been set.
@@ -454,10 +526,13 @@ func (yk *YubiKey) PINRetries() (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("command failed: %w", err)
 	}
-	// Tag 0x06 encodes [totalTries, remainingTries].
+	// Tag 0x06 encodes [totalTries, remainingTries], or the reverse on Token2 keys.
 	retries, err := findTLVTag(resp, 0x06)
 	if err != nil || len(retries) != 2 {
 		return 0, errors.New("unexpected PIN metadata")
+	}
+	if yk.token2 {
+		return int(retries[0]), nil
 	}
 	return int(retries[1]), nil
 }
@@ -926,15 +1001,21 @@ func ykSetRetries(tx *scTx, managementKey []byte, pin string, pinRetries int, pu
 }
 
 func ykSelectApplication(tx *scTx, id []byte) error {
-	cmd := apdu{
+	_, err := ykSelect(tx, id)
+	return err
+}
+
+// ykSelect selects the application id and returns the card's response.
+func ykSelect(tx *scTx, id []byte) ([]byte, error) {
+	resp, err := tx.Transmit(apdu{
 		instruction: insSelectApplication,
 		param1:      0x04,
-		data:        id[:],
+		data:        id,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("command failed: %w", err)
 	}
-	if _, err := tx.Transmit(cmd); err != nil {
-		return fmt.Errorf("command failed: %w", err)
-	}
-	return nil
+	return resp, nil
 }
 
 func ykVersion(tx *scTx) (*version, error) {

@@ -27,7 +27,7 @@ import (
 // pin (used for both PIN and PUK) and mk are set on every test card by
 // eachFake, since firmware 5.7 FIPS refuses to generate keys or read
 // PIN-protected objects with factory credentials.
-const pin = "testtest"
+const pin = "hunter11"
 
 var mk = bytes.Repeat([]byte{0x42}, 24)
 
@@ -64,13 +64,13 @@ func eachFake(t *testing.T, test func(t *testing.T, fw *fakeyk.Firmware, yk *piv
 			}
 			t.Cleanup(func() { yk.Close() })
 			open()
-			if err := yk.SetPIN(piv.DefaultPIN, pin); err != nil {
+			if err := yk.SetPIN(yk.DefaultPIN(), pin); err != nil {
 				t.Fatal(err)
 			}
-			if err := yk.SetPUK(piv.DefaultPUK, pin); err != nil {
+			if err := yk.SetPUK(yk.DefaultPUK(), pin); err != nil {
 				t.Fatal(err)
 			}
-			if err := yk.SetManagementKey(piv.DefaultManagementKey, mk); err != nil {
+			if err := yk.SetManagementKey(yk.DefaultManagementKey(), mk); err != nil {
 				t.Fatal(err)
 			}
 			test(t, fw, open(), open)
@@ -326,11 +326,11 @@ func TestMLDSASlotKey(t *testing.T) {
 		// The stored key must be bound to the ML-DSA slot key.
 		other := slot(t, 0x83)
 		otherKey := generate(t, yk, other, piv.PINPolicyOnce)
-		data, err := yk.Object(0x5fa182)
+		data, err := yk.Object(objectID(yk, slot(t, 0x82)))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := yk.SetObject(mk, 0x5fa183, data); err != nil {
+		if err := yk.SetObject(mk, objectID(yk, slot(t, 0x83)), data); err != nil {
 			t.Fatal(err)
 		}
 		otherCert := certify(t, yk, other, otherKey, stored.Public())

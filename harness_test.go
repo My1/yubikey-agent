@@ -69,6 +69,7 @@ type env struct {
 
 	version piv.Version
 	fips    bool
+	token2  bool
 	serial  uint32
 
 	mu      sync.Mutex
@@ -102,7 +103,7 @@ func newEnv(t *testing.T, fw *fakeyk.Firmware) *env {
 // YubiKey.
 func newEnvSerial(t *testing.T, fw *fakeyk.Firmware, serial uint32) *env {
 	t.Helper()
-	e := &env{t: t, card: fakeyk.NewTest(t, fw, serial), version: fw.Version(), fips: fw.FIPS(), serial: serial}
+	e := &env{t: t, card: fakeyk.NewTest(t, fw, serial), version: fw.Version(), fips: fw.FIPS(), token2: fw.Token2(), serial: serial}
 	log.SetOutput(io.MultiWriter(t.Output(), logWriter{e}))
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	e.agent = &Agent{
@@ -147,7 +148,7 @@ func (e *env) otherProgramKey() crypto.PublicKey {
 	e.t.Helper()
 	yk := e.open()
 	defer yk.Close()
-	mk := piv.DefaultManagementKey
+	mk := yk.DefaultManagementKey()
 	if e.fips57() {
 		mk = e.otherToolAccess(yk, "hunter22", true)
 	}
@@ -191,7 +192,7 @@ func (e *env) generateX25519(slot piv.Slot) []byte {
 		e.t.Fatal(err)
 	}
 	defer yk.Close()
-	mk := piv.DefaultManagementKey
+	mk := yk.DefaultManagementKey()
 	if e.fips57() {
 		e.testCredentials(yk)
 		mk = testKey
@@ -201,12 +202,24 @@ func (e *env) generateX25519(slot piv.Slot) []byte {
 	}
 	// GENERATE ASYMMETRIC KEY PAIR: alg 0xe1 (X25519), PIN policy once, touch
 	// policy never. Response: 7F49 { 86 <32-byte key> } 9000.
-	resp, err := conn.Transmit([]byte{0x00, 0x47, 0x00, byte(slot.Key), 0x0b,
+	resp, err := transmit(conn, []byte{0x00, 0x47, 0x00, byte(slot.Key), 0x0b,
 		0xac, 0x09, 0x80, 0x01, 0xe1, 0xaa, 0x01, 0x02, 0xab, 0x01, 0x01})
 	if err != nil {
 		e.t.Fatalf("generating an X25519 key: %v", err)
 	}
 	return resp
+}
+
+// transmit sends cmd and collects a response that needs GET RESPONSE, which on
+// Token2 keys is any with data.
+func transmit(c piv.Conn, cmd []byte) ([]byte, error) {
+	resp, err := c.Transmit(cmd)
+	var data []byte
+	for err == nil && len(resp) >= 2 && resp[len(resp)-2] == 0x61 {
+		data = append(data, resp[:len(resp)-2]...)
+		resp, err = c.Transmit([]byte{0x00, 0xc0, 0x00, 0x00, resp[len(resp)-1]})
+	}
+	return append(data, resp...), err
 }
 
 // olderSetup simulates a YubiKey set up by an earlier version of yubikey-agent
@@ -328,7 +341,7 @@ func (e *env) otherToolAccess(yk *piv.YubiKey, pin string, mark bool) []byte {
 	e.t.Helper()
 	key := make([]byte, 24)
 	rand.Read(key)
-	if err := yk.SetManagementKey(piv.DefaultManagementKey, key); err != nil {
+	if err := yk.SetManagementKey(yk.DefaultManagementKey(), key); err != nil {
 		e.t.Fatal(err)
 	}
 	if err := yk.SetMetadata(key, &piv.Metadata{ManagementKey: &key}); err != nil {
@@ -339,10 +352,10 @@ func (e *env) otherToolAccess(yk *piv.YubiKey, pin string, mark bool) []byte {
 			e.t.Fatal(err)
 		}
 	}
-	if err := yk.SetPIN(piv.DefaultPIN, pin); err != nil {
+	if err := yk.SetPIN(yk.DefaultPIN(), pin); err != nil {
 		e.t.Fatal(err)
 	}
-	if err := yk.SetPUK(piv.DefaultPUK, pin); err != nil {
+	if err := yk.SetPUK(yk.DefaultPUK(), pin); err != nil {
 		e.t.Fatal(err)
 	}
 	e.mu.Lock()
@@ -367,6 +380,9 @@ func (e *env) otherToolChanges(pin string) {
 		e.t.Fatal(err)
 	}
 	for _, id := range []uint32{0x5fff00, 0x5fc102} {
+		if id == 0x5fc102 && e.chuidOnce() {
+			continue
+		}
 		data, err := yk.Object(id)
 		if errors.Is(err, piv.ErrNotFound) {
 			continue
@@ -429,7 +445,7 @@ func (e *env) duringPrompt(f func()) {
 }
 
 // testPIN and testKey are the credentials configured by testCredentials.
-const testPIN = "testtest"
+const testPIN = "hunter11"
 
 var testKey = bytes.Repeat([]byte{0x42}, 24)
 
@@ -445,13 +461,13 @@ func (e *env) testCredentials(yk *piv.YubiKey) {
 	if yk.AuthenticateManagementKey(testKey) == nil {
 		return
 	}
-	if err := yk.SetPIN(piv.DefaultPIN, testPIN); err != nil {
+	if err := yk.SetPIN(yk.DefaultPIN(), testPIN); err != nil {
 		e.t.Fatal(err)
 	}
-	if err := yk.SetPUK(piv.DefaultPUK, testPIN); err != nil {
+	if err := yk.SetPUK(yk.DefaultPUK(), testPIN); err != nil {
 		e.t.Fatal(err)
 	}
-	if err := yk.SetManagementKey(piv.DefaultManagementKey, testKey); err != nil {
+	if err := yk.SetManagementKey(yk.DefaultManagementKey(), testKey); err != nil {
 		e.t.Fatal(err)
 	}
 	e.mu.Lock()
@@ -506,6 +522,34 @@ func (e *env) fips57() bool {
 
 func (e *env) x25519() bool {
 	return e.ed25519() && !e.fips57()
+}
+
+// tries returns the number of PIN and PUK tries.
+func (e *env) tries() int {
+	if e.token2 {
+		return 6
+	}
+	return 3
+}
+
+// chuidOnce reports whether the CHUID can be changed only once per PIV reset
+// and survives the reset, which goes for Token2 keys. Tests leave it alone there.
+func (e *env) chuidOnce() bool { return e.token2 }
+
+// unblock returns how the user is told to unblock the PIN.
+func (e *env) unblock() string {
+	if e.token2 {
+		return "token2-piv-tool -a unblock-pin"
+	}
+	return "ykman piv access unblock-pin"
+}
+
+// defaultCredentials returns the factory PIN and PUK.
+func (e *env) defaultCredentials() (pin, puk string) {
+	if e.token2 {
+		return "865362", "86536286"
+	}
+	return piv.DefaultPIN, piv.DefaultPUK
 }
 
 func (e *env) pinPolicyNever() bool {

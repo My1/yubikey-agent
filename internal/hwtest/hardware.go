@@ -21,8 +21,9 @@ import (
 	"filippo.io/yubikey-agent/internal/piv"
 )
 
-// testKeys lists the serial numbers of dedicated hardware YubiKeys that tests
-// are allowed to wipe.
+// testKeys lists the serial numbers of dedicated hardware YubiKeys and Token2
+// keys that tests are allowed to wipe. Token2 keys also need to be in
+// token2TestKeys.
 var testKeys = []uint32{
 	6645644,  // YubiKey 4, firmware 4.3.7
 	17182111, // YubiKey 5C Nano FIPS, firmware 5.4.3 FIPS
@@ -81,7 +82,7 @@ func gate() ([]*Key, error) {
 	if err := agentNotRunning(); err != nil {
 		return nil, err
 	}
-	usb, err := usbYubiKeys()
+	usb, err := usbKeys()
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +94,7 @@ func gate() ([]*Key, error) {
 		return nil, errors.New("hwtest: no test key is connected")
 	}
 	if len(keys) != usb {
-		return nil, fmt.Errorf("hwtest: %d YubiKeys are connected over USB, and only %d are test keys with a smart card reader", usb, len(keys))
+		return nil, fmt.Errorf("hwtest: %d keys are connected over USB, and only %d are test keys with a smart card reader", usb, len(keys))
 	}
 	return keys, nil
 }
@@ -112,9 +113,10 @@ func agentNotRunning() error {
 	return fmt.Errorf("hwtest: looking for a yubikey-agent process: %w", err)
 }
 
-// usbYubiKeys counts connected USB devices with Yubico's vendor ID (0x1050),
-// including keys whose CCID interface is disabled or hidden from PC/SC.
-func usbYubiKeys() (int, error) {
+// usbKeys counts connected USB devices with the vendor ID of Yubico (0x1050) or
+// Token2 (0x349e), including keys whose CCID interface is disabled or hidden
+// from PC/SC.
+func usbKeys() (int, error) {
 	switch runtime.GOOS {
 	case "darwin":
 		out, err := exec.Command("ioreg", "-p", "IOUSB", "-l", "-w", "0").Output()
@@ -123,7 +125,8 @@ func usbYubiKeys() (int, error) {
 		}
 		n := 0
 		for line := range bytes.Lines(out) {
-			if strings.TrimLeft(string(bytes.TrimSpace(line)), "| ") == `"idVendor" = 4176` {
+			switch strings.TrimLeft(string(bytes.TrimSpace(line)), "| ") {
+			case `"idVendor" = 4176`, `"idVendor" = 13470`:
 				n++
 			}
 		}
@@ -139,7 +142,8 @@ func usbYubiKeys() (int, error) {
 			if err != nil {
 				return 0, fmt.Errorf("hwtest: listing USB devices: %w", err)
 			}
-			if strings.TrimSpace(string(id)) == "1050" {
+			switch strings.TrimSpace(string(id)) {
+			case "1050", "349e":
 				n++
 			}
 		}
